@@ -5,6 +5,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -133,15 +134,21 @@ def _redirect_std_streams_to_null() -> None:
     sys.stdin = null_r
     sys.stdout = null_w
     sys.stderr = null_w
+    set_os_std_handle(STD_INPUT_HANDLE, null_r.fileno())
+    set_os_std_handle(STD_OUTPUT_HANDLE, null_w.fileno())
+    set_os_std_handle(STD_ERROR_HANDLE, null_w.fileno())
+
+
+def set_os_std_handle(which: int, fd: int) -> None:
+    """Point the Windows standard handle ``which`` (``STD_*_HANDLE``) at file descriptor ``fd``.
+    Children started without that stream set, and native code, use this handle, not fd 0-2.
+    Nothing to do elsewhere: there the file descriptors are the standard streams."""
     if os.name != "nt":
         return
     import ctypes
     import msvcrt
 
-    kernel32 = ctypes.windll.kernel32
-    kernel32.SetStdHandle(STD_INPUT_HANDLE, ctypes.c_void_p(msvcrt.get_osfhandle(null_r.fileno())))
-    kernel32.SetStdHandle(STD_OUTPUT_HANDLE, ctypes.c_void_p(msvcrt.get_osfhandle(null_w.fileno())))
-    kernel32.SetStdHandle(STD_ERROR_HANDLE, ctypes.c_void_p(msvcrt.get_osfhandle(null_w.fileno())))
+    ctypes.windll.kernel32.SetStdHandle(which, ctypes.c_void_p(msvcrt.get_osfhandle(fd)))
 
 
 def drop_console_window() -> None:
@@ -218,13 +225,16 @@ def without_app_library_path(environment: Mapping[str, str], app_dir: PurePosixP
     return child
 
 
-def host_program_environment() -> dict[str, str] | None:
+def host_program_environment() -> dict[str, str]:
     """Environment for programs of the user's system that Jasna starts (shutdown, the user's own
-    commands, the file manager); ``None`` keeps the inherited one off Linux."""
+    commands, the file manager, the update helper and the Jasna it starts again): without Jasna's
+    main-process marker, which makes a Jasna started from it exit at once, and on Linux without the
+    app's library folders."""
+    environment = {name: value for name, value in os.environ.items() if name != "JASNA_MAIN_PID"}
     if sys.platform != "linux":
-        return None
+        return environment
     app_dir = PurePosixPath(sys.executable).parent if is_frozen() else PurePosixPath(sys.prefix)
-    return without_app_library_path(os.environ, app_dir)
+    return without_app_library_path(environment, app_dir)
 
 
 def windows_module_loaded(name: str) -> bool:
@@ -273,6 +283,30 @@ def tvai_setup_problems(ffmpeg_path: str) -> list[TvaiSetupProblem]:
     if not Path(ffmpeg_path).is_file():
         problems.append(TvaiSetupProblem("ffmpeg_not_found", f"TVAI ffmpeg not found: {ffmpeg_path}", ffmpeg_path))
     return problems
+
+
+def committable_bytes() -> int:
+    """Memory this process can still take before the system runs out: on Windows the commit
+    left (RAM plus page file, which page-locked RAM also counts against), elsewhere the
+    available RAM."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                        ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                        ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+                        ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+                        ("ullAvailExtendedVirtual", ctypes.c_uint64)]
+
+        status = MemoryStatus(dwLength=ctypes.sizeof(MemoryStatus))
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise ctypes.WinError()
+        return status.ullAvailPageFile
+    import psutil
+
+    return psutil.virtual_memory().available
 
 
 def get_user_config_dir(app_name: str) -> Path:
@@ -328,8 +362,25 @@ def atomic_write(path: Path, mode: str):
     commit_file(partial, path)
 
 
+_REPLACE_ATTEMPTS = 40
+_REPLACE_RETRY_SECONDS = 0.25
+
+
+def _replace(partial: Path, path: Path) -> None:
+    """Rename ``partial`` over ``path``; on Windows waits up to 10 s while another program
+    (a virus scanner, the search indexer, a sync client) still has either file open."""
+    for attempt in range(1, _REPLACE_ATTEMPTS + 1):
+        try:
+            partial.replace(path)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == _REPLACE_ATTEMPTS:
+                raise
+            time.sleep(_REPLACE_RETRY_SECONDS)
+
+
 def commit_file(partial: Path, path: Path) -> None:
-    partial.replace(path)
+    _replace(partial, path)
     if os.name == "posix":
         descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:

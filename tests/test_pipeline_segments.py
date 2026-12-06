@@ -67,10 +67,9 @@ def _smart_pipeline(tmp_path, segments, spans, **kwargs) -> Pipeline:
 
 
 @contextmanager
-def _smart_run(vendor=AcceleratorVendor.NVIDIA):
+def _smart_run():
     """Patch out decoding, encoding and the restorers; yields their mocks by name."""
     with (
-        patch("jasna.pipeline.vendor_for_device", return_value=vendor),
         patch("jasna.pipeline.VideoEncoder") as encoder,
         patch("jasna.pipeline.Progressbar") as progressbar,
         patch("jasna.pipeline.create_copy_fragment") as copy_fragment,
@@ -131,7 +130,7 @@ def test_a_failed_basicvsrpp_segment_job_keeps_its_finished_parts_for_the_next_r
     first, rerun = (_segment_pipeline(tmp_path, (SegmentRange(2.5, 3.0),), ONE_RENDER) for _ in range(2))
     first.input_video.touch()
 
-    with patch("jasna.pipeline.get_video_meta_data", return_value=METADATA), _smart_run() as mocks:
+    with patch("jasna.pipeline.restoration_metadata", return_value=METADATA), _smart_run() as mocks:
         mocks["concatenate"].side_effect = [RuntimeError("assembly failed"), None]
         with pytest.raises(RuntimeError, match="assembly failed"):
             first.run()
@@ -203,6 +202,13 @@ def test_everything_is_encoded_again_only_when_h264_exceeds_the_encoder_b_frame_
     steps = _steps((SegmentRange(2.5, 3.0),), ONE_RENDER, max_b_frames=max_b_frames, vendor=vendor)
 
     assert steps.full_reencode_ranges == (((75, 90),) if full_reencode else None)
+
+
+@pytest.mark.parametrize("codec", ["h264", "hevc", "av1"])
+def test_the_cpu_encoder_encodes_everything_again_since_its_parts_cannot_sit_between_copied_ones(codec) -> None:
+    steps = _steps((SegmentRange(2.5, 3.0),), ONE_RENDER, codec=codec, vendor=AcceleratorVendor.CPU)
+
+    assert steps.full_reencode_ranges == ((75, 90),)
 
 
 def test_mixed_job_batches_ltx_spans_and_keeps_fragments_in_span_order(tmp_path) -> None:
@@ -361,9 +367,29 @@ def test_pipeline_keeps_ltx_checkpoint_until_success(tmp_path, cancelled):
     if cancelled:
         pipeline.cancel()
     with (
-        patch("jasna.pipeline.get_video_meta_data", return_value=video_metadata()),
+        patch("jasna.pipeline.restoration_metadata", return_value=video_metadata()),
         patch.object(Pipeline, "_run_ltx"),
     ):
         pipeline.run()
     assert pipeline.resume.root.exists() is cancelled
     assert pipeline.completed is not cancelled
+
+
+def test_an_8k_segment_decode_leaves_room_for_the_fragment_encoder(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from jasna.media.encoder_options import nvenc_vram_bytes, resolve_encoder_options
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: SimpleNamespace(total_memory=24 << 30))
+
+    def large_window_budget(metadata) -> int:
+        pipeline = make_pipeline(restoration_model_name="ltx", ltx_files=TRIAL_FILES, vr_mode="off", codec="hevc")
+        pipeline.configure_vr(metadata)
+        return pipeline.ltx_segment_render(metadata).budget(768)
+
+    source_8k = video_metadata(video_width=8192, video_height=4096)
+    spec, options = resolve_encoder_options(AcceleratorVendor.NVIDIA, "hevc", source_8k, {}, smart_fragment=True)
+    fragment_encoder = nvenc_vram_bytes(spec, options, width=8192, height=4096)
+
+    budget_4k = large_window_budget(video_metadata(video_width=3840, video_height=2160))
+    assert large_window_budget(source_8k) + fragment_encoder <= budget_4k

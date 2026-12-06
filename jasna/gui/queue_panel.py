@@ -1,6 +1,7 @@
 """Queue panel - left side job list management."""
 
 import logging
+from collections.abc import Callable
 from typing import Iterable
 
 import customtkinter as ctk
@@ -59,6 +60,9 @@ class QueuePanel(ctk.CTkFrame):
         self._running = False
         self._processing_job_id: int | None = None
         self._on_edit_segments: callable = None
+        self._on_show_history: callable = None
+        self._preset_names: list[str] = []
+        self._preset_check: Callable[[list[JobItem], str | None], bool] = lambda _jobs, _preset: True
         
         self._build_toolbar()
         self._build_list_area()
@@ -183,6 +187,19 @@ class QueuePanel(ctk.CTkFrame):
             command=self._on_clear_completed,
         )
         self._clear_completed_btn.pack(side="right", padx=(0, 6))
+
+        self._history_btn = ctk.CTkButton(
+            actions_row,
+            text=t("btn_history"),
+            font=(Fonts.FAMILY, Fonts.SIZE_SMALL),
+            fg_color=Colors.BG_CARD,
+            hover_color=Colors.BORDER_LIGHT,
+            text_color=Colors.TEXT_PRIMARY,
+            height=28,
+            width=80,
+            command=lambda: self._on_show_history(),
+        )
+        self._history_btn.pack(side="right", padx=(0, 6))
         
         self._output_bar = OutputLocationBar(
             footer, on_edited=self._on_output_edited, on_folder_set=self._on_output_folder_set
@@ -296,21 +313,25 @@ class QueuePanel(ctk.CTkFrame):
             on_copy_path=lambda j=job: self._copy_job_path(j),
             on_open_restored_output=lambda j=job: self._open_restored_output(j),
             on_requeue=lambda j=job: self._requeue_job(j),
+            preset_names=self._preset_names,
+            on_preset_picked=lambda preset, j=job: self._set_job_preset(j, preset),
+            on_preset_for_all_pending=self._set_pending_presets,
         )
         widget.pack(fill="x", pady=(0, 4))
         self._job_widgets[index] = widget
         widget.set_player_enabled(not self._running)
         widget.set_removable(not self._running or job.id != self._processing_job_id)
         widget.set_segment_summary(self._segment_summary(job), selected=bool(job.segments))
-        self.update_job_status(job.id, job.status, job.progress, elapsed_seconds=job.elapsed_seconds)
+        self.update_job_status(job.id, job.status, job.progress)
         if job.has_conflict and job.status is JobStatus.PENDING:
             widget.set_conflict(True)
 
-    def add_jobs(self, jobs: Iterable[JobItem]) -> None:
-        """Append the jobs whose input is not queued yet, keeping their own options."""
+    def add_jobs(self, jobs: Iterable[JobItem]) -> list[JobItem]:
+        """Append the jobs whose input is not queued yet, keeping their own options; returns the added jobs."""
         added = self._queue.add_unique(jobs)
         if not added:
-            return
+            return added
+        self._unpin_unknown_presets(added)
         first_index = len(self._queue) - len(added)
         for index, job in enumerate(added, first_index):
             output_path = self._get_output_path(job.path)
@@ -323,6 +344,7 @@ class QueuePanel(ctk.CTkFrame):
         self._update_count()
         if self._on_jobs_changed:
             self._on_jobs_changed()
+        return added
 
     def _play_job(self, job: JobItem) -> None:
         if not self._running and self._on_play:
@@ -371,6 +393,47 @@ class QueuePanel(ctk.CTkFrame):
             ),
             requeueable=job.status in FINISHED_STATUSES,
         )
+
+    def set_preset_names(self, names: list[str]) -> None:
+        """Offer these presets on every row; rows pinned to a preset that is gone follow the
+        settings panel again."""
+        self._preset_names = list(names)
+        orphaned = self._unpin_unknown_presets(self._queue)
+        self._render_page()
+        if orphaned and self._on_jobs_changed:
+            self._on_jobs_changed()
+
+    def _unpin_unknown_presets(self, jobs: Iterable[JobItem]) -> int:
+        """Jobs pinned to a preset that is gone follow the settings panel again; returns how many."""
+        orphaned = [
+            job for job in jobs
+            if job.preset is not None and job.preset not in self._preset_names and job.try_set_preset(None)
+        ]
+        if orphaned:
+            logger.info("%d queued videos use the current settings again: their preset is gone", len(orphaned))
+        return len(orphaned)
+
+    def set_preset_check(self, check: Callable[[list[JobItem], str | None], bool]) -> None:
+        """``check(jobs, preset)`` says whether waiting ``jobs`` may take ``preset``; it explains a refusal itself."""
+        self._preset_check = check
+
+    def _set_job_preset(self, job: JobItem, preset: str | None) -> None:
+        pinned = job.status is JobStatus.PENDING and self._preset_check([job], preset) and job.try_set_preset(preset)
+        index = self._queue.index_of(job.id)
+        widget = None if index is None else self._job_widgets[index]
+        if widget is not None:
+            widget.set_preset(job.preset, editable=job.status is JobStatus.PENDING)
+        if pinned and self._on_jobs_changed:
+            self._on_jobs_changed()
+
+    def _set_pending_presets(self, preset: str | None) -> None:
+        if not self._preset_check([job for job in self._queue if job.status is JobStatus.PENDING], preset):
+            return
+        for job, widget in zip(self._queue, self._job_widgets):
+            if job.status is JobStatus.PENDING and job.try_set_preset(preset) and widget is not None:
+                widget.set_preset(preset, editable=True)
+        if self._on_jobs_changed:
+            self._on_jobs_changed()
 
     def _edit_segments(self, job: JobItem) -> None:
         if job.status is JobStatus.PENDING:
@@ -432,9 +495,7 @@ class QueuePanel(ctk.CTkFrame):
 
     def reset_jobs_for_run(self) -> None:
         for job in self._queue:
-            job.error_message = ""
-            job.output_path = None
-            job.elapsed_seconds = None
+            job.reset_for_run()
             self.update_job_status(job.id, JobStatus.PENDING)
         self._refresh_conflicts()
         
@@ -456,20 +517,21 @@ class QueuePanel(ctk.CTkFrame):
     def set_on_play(self, callback: callable) -> None:
         self._on_play = callback
 
+    def set_on_show_history(self, callback: callable) -> None:
+        self._on_show_history = callback
+
     def set_initial_output(self, folder: str = "", pattern: str = ""):
         self._output_bar.set_folder(folder)
         if pattern:
             self._output_bar.set_pattern(pattern)
         
-    def update_job_status(self, job_id: int, status: JobStatus, progress: float = 0.0, fps: float = 0.0, eta_seconds: float = 0.0, elapsed_seconds: float | None = None, stage: StageProgress | None = None):
+    def update_job_status(self, job_id: int, status: JobStatus, progress: float = 0.0, fps: float = 0.0, eta_seconds: float = 0.0, stage: StageProgress | None = None):
         idx = self._queue.index_of(job_id)
         if idx is None:
             return
         job = self._queue[idx]
         job.status = status
         job.progress = progress
-        if status is JobStatus.COMPLETED and elapsed_seconds is not None:
-            job.elapsed_seconds = elapsed_seconds
         widget = self._job_widgets[idx]
         if widget is None:
             return
@@ -487,9 +549,9 @@ class QueuePanel(ctk.CTkFrame):
         if status == JobStatus.PROCESSING:
             widget.set_progress(progress)
             widget.set_fps_eta(fps, eta_seconds, stage)
-        elif status == JobStatus.COMPLETED and elapsed_seconds is not None:
+        elif status == JobStatus.COMPLETED and job.elapsed_seconds is not None:
             widget.hide_progress()
-            widget.set_completed(elapsed_seconds)
+            widget.set_completed(job.elapsed_seconds)
         else:
             widget.hide_progress()
             widget.set_fps_eta(0.0, 0.0, None)
@@ -499,6 +561,7 @@ class QueuePanel(ctk.CTkFrame):
             widget.set_conflict(False)
         widget.set_segments_editable(status is JobStatus.PENDING)
         widget.set_action_menu_visible(status is not JobStatus.PROCESSING)
+        widget.set_preset(job.preset, editable=status is JobStatus.PENDING)
         self._set_widget_action_options(job, widget)
                 
     def _refresh_conflicts(self):
@@ -613,6 +676,7 @@ class QueuePanel(ctk.CTkFrame):
             widget.set_segments_editable(job.status is JobStatus.PENDING)
             widget.set_player_enabled(not running)
             widget.set_action_menu_visible(index != processing_idx and job.status is not JobStatus.PROCESSING)
+            widget.set_preset(job.preset, editable=job.status is JobStatus.PENDING)
             self._set_widget_action_options(job, widget)
 
     def enable_file_drop(self):

@@ -32,13 +32,21 @@ _ENCODER_CQ_SPECS: dict[
         "hevc": EncoderCqSpec(default=25, minimum=0, maximum=51),
         "av1": EncoderCqSpec(default=16, minimum=1, maximum=51),
     },
+    # CRF of libx264, libx265 and libsvtav1.
+    AcceleratorVendor.CPU: {
+        "h264": EncoderCqSpec(default=20, minimum=0, maximum=51),
+        "hevc": EncoderCqSpec(default=22, minimum=0, maximum=51),
+        "av1": EncoderCqSpec(default=30, minimum=1, maximum=63),
+    },
 }
 
 
 # The smallest frame (width, height) each AMF encoder opens on an R9700 (AMF 26.20).
 # Smaller frames fail with an FFmpeg "Internal bug" error, or hang the encoder.
 AMF_MIN_SIZE = {"h264": (96, 38), "hevc": (384, 128), "av1": (320, 128)}
-_CODEC_NAMES = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}
+# NVENC and AMF open no frame wider or taller than this.
+GPU_MAX_SIDE = {"h264": 4096, "hevc": 8192, "av1": 8192}
+CODEC_NAMES = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1", "ffv1": "FFV1", "prores": "ProRes"}
 
 
 def _fits(codec: str, width: int, height: int) -> bool:
@@ -47,14 +55,20 @@ def _fits(codec: str, width: int, height: int) -> bool:
 
 
 def require_encodable_size(vendor: AcceleratorVendor, codec: str, width: int, height: int) -> None:
+    max_side = GPU_MAX_SIDE.get(codec)
+    if vendor is not AcceleratorVendor.CPU and max_side is not None and max(width, height) > max_side:
+        raise UnsupportedVideoError(
+            f"{CODEC_NAMES[codec]} on the GPU stops at {max_side} pixels, and the output is {width}x{height}. "
+            + ("Pick HEVC or AV1, or the CPU encoder." if codec == "h264" else "Pick a lower upscale height, or the CPU encoder.")
+        )
     if vendor is not AcceleratorVendor.AMD or _fits(codec, width, height):
         return
     min_width, min_height = AMF_MIN_SIZE[codec]
     message = (
-        f"The AMD video encoder can't make {_CODEC_NAMES[codec]} videos smaller than "
+        f"The AMD video encoder can't make {CODEC_NAMES[codec]} videos smaller than "
         f"{min_width}x{min_height} pixels, and this video is {width}x{height}."
     )
-    fitting = [_CODEC_NAMES[other] for other in AMF_MIN_SIZE if _fits(other, width, height)]
+    fitting = [CODEC_NAMES[other] for other in AMF_MIN_SIZE if _fits(other, width, height)]
     if fitting:
         message += f" Choose {' or '.join(fitting)} instead."
     raise UnsupportedVideoError(message)
@@ -146,6 +160,10 @@ def resolve_encoder_settings(
     """Validated ``settings`` with one ``cq``: ``cq`` when given, else the CQ control in
     ``settings``, else the codec's default. Callers reject conflicting CQ controls first."""
     resolved = dict(settings)
+    if codec in FIXED_QUALITY_CODECS:
+        if cq is not None or cq_controls(resolved, vendor):
+            raise ValueError(f"{CODEC_NAMES[codec]} has a fixed quality and takes no CQ")
+        return validate_encoder_settings(resolved, codec=codec, vendor=vendor)
     if cq is None and (controls := cq_controls(resolved, vendor)):
         cq = resolved.pop(controls[0])
     resolved["cq"] = resolve_cq(cq, codec=codec, vendor=vendor)
@@ -215,6 +233,26 @@ AMF_SUPPORTED_ENCODER_SETTINGS_BY_CODEC: dict[str, frozenset[str]] = {
     "av1": _COMMON_AMF_ENCODER_SETTINGS | {"bitdepth", "aq_mode"},
 }
 
+FIXED_QUALITY_CODECS = frozenset({"ffv1", "prores"})
+"""Codecs for editing (FFV1 lossless, ProRes 422 HQ): no CQ, no bitrate cap, and only the CPU encodes them."""
+
+# ``cq`` is the CRF; the ``*-params`` keys pass the encoder's own options through.
+_COMMON_CPU_ENCODER_SETTINGS: frozenset[str] = frozenset({"preset", "cq", "g", "maxrate", "bufsize"})
+
+CPU_SUPPORTED_ENCODER_SETTINGS_BY_CODEC: dict[str, frozenset[str]] = {
+    "hevc": _COMMON_CPU_ENCODER_SETTINGS | {"tune", "profile", "bf", "x265-params"},
+    "h264": _COMMON_CPU_ENCODER_SETTINGS | {"tune", "profile", "bf", "x264-params"},
+    "av1": _COMMON_CPU_ENCODER_SETTINGS | {"svtav1-params"},
+    "ffv1": frozenset({"level", "slices", "slicecrc", "context", "coder", "g"}),
+    "prores": frozenset({"profile", "vendor"}),
+}
+
+_SUPPORTED_ENCODER_SETTINGS_BY_VENDOR = {
+    AcceleratorVendor.NVIDIA: SUPPORTED_ENCODER_SETTINGS_BY_CODEC,
+    AcceleratorVendor.AMD: AMF_SUPPORTED_ENCODER_SETTINGS_BY_CODEC,
+    AcceleratorVendor.CPU: CPU_SUPPORTED_ENCODER_SETTINGS_BY_CODEC,
+}
+
 
 
 def _parse_encoder_setting_scalar(value: str) -> object:
@@ -267,11 +305,7 @@ def validate_encoder_settings(
     codec: str,
     vendor: AcceleratorVendor | str,
 ) -> dict[str, object]:
-    by_codec = (
-        AMF_SUPPORTED_ENCODER_SETTINGS_BY_CODEC
-        if AcceleratorVendor(str(vendor)) is AcceleratorVendor.AMD
-        else SUPPORTED_ENCODER_SETTINGS_BY_CODEC
-    )
+    by_codec = _SUPPORTED_ENCODER_SETTINGS_BY_VENDOR[AcceleratorVendor(str(vendor))]
     if "spatial_aq" in settings and "spatial-aq" in settings:
         raise ValueError(
             "Conflicting encoder settings: spatial_aq and spatial-aq are aliases; use only one"

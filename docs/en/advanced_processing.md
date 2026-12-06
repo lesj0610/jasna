@@ -10,7 +10,7 @@ Restored areas can have some noise. **Denoise Strength**
 frame is not changed. Start with `low`, and go higher only if the noise is
 still visible.
 
-With LTX it only works on the BasicVSR++ parts of **LTX only for big mosaics**.
+With LTX it only works on the small mosaics of **LTX only for big mosaics**.
 
 ## Detection stability
 
@@ -46,11 +46,17 @@ For 60 (or 59.94) FPS video, **Reduce 60 FPS to 30 FPS**
 FPS. That is half the work. Audio and speed stay correct. Other frame rates
 are not changed.
 
+- **Auto** (`auto`, default): only with LTX, where it saves the most time.
+- **Always** (`on`): with every model.
+- **Never** (`off`): keep the full frame rate.
+
 ```bash
-jasna --input input.mp4 --output output.mp4 --retarget-high-fps
+jasna --input input.mp4 --output output.mp4 --retarget-high-fps off
 ```
 
-Cannot be used with [selected ranges](segments.md) or streaming.
+With [selected ranges](segments.md), Auto keeps the
+full frame rate and Always can't be used. Not with streaming. Double frame rate
+[deinterlacing](#interlaced-video) keeps all its frames.
 
 ## Playable While Processing (fMP4)
 
@@ -66,6 +72,29 @@ jasna --input input.mp4 --output output.mp4 --fmp4
 The video grows a few seconds at a time, and players can show the wrong
 length until the job ends. Works only for `.mp4` and `.mov` output. Not
 available with streaming or [selected ranges](segments.md).
+
+## Interlaced video
+
+Old TV, camcorder and DVD recordings are often interlaced: moving things show
+thin comb lines. Set **Deinterlace** in the **Model** tab (Advanced view,
+`--deinterlace`) to `Fast` for these videos. Jasna then looks at the picture to
+find them, also when the file says it is progressive, and removes the lines
+while it reads them, so detection and restoration see a clean picture. It is
+`Off` by default.
+
+```bash
+jasna --input old_tape.mkv --output out.mkv --deinterlace fast
+```
+
+`Fast, double frame rate` (`double`) turns each half-picture (field) into a
+frame of its own: motion looks smoother, the video gets twice the frames (25 fps becomes 50 fps)
+and the job takes about twice as long. It can't be used with
+[selected ranges](segments.md).
+
+Normal (progressive) videos are not changed. With `Fast` the frame rate stays
+the same. Checking the picture adds a second or two before a job starts. Computer
+graphics with thin moving lines can be taken for interlaced video; set `Off`
+for those. Interlaced videos can't be restored in [selected ranges](segments.md).
 
 ## Color LUT
 
@@ -95,8 +124,9 @@ instead of copied, so sharpening covers the whole video.
 
 **Upscale Video** in the **Upscale** tab (`--upscale`) makes the whole saved
 video bigger and sharper, not only the restored areas. Pick the output height
-(`--upscale-height`: 1080p, 1440p or 4K); the width keeps the picture's shape.
-Videos that are already this tall are not upscaled.
+(`--upscale-height`: 1080p, 1440p, 4K, or **Custom…** for any even height from
+480 to 4320); the width keeps the picture's shape. Videos that are already this
+tall are not upscaled.
 
 - **SPAN** (`span`): a fast AI upscaler. NVIDIA and AMD. On NVIDIA it is
   prepared once for each new video size, which takes about half a minute.
@@ -116,9 +146,23 @@ jasna --input in.mp4 --output out.mp4 --restoration-model-name ltx --upscale spa
 
 **Strength** (`--upscale-strength`, 0–1) mixes in a plain resize for a softer,
 more natural look. Works with BasicVSR++ and LTX. The whole video is restored,
-so it is not available with [selected ranges](segments.md), streaming or
-`--ltx-auto-split`; in the app, **LTX only for big mosaics** is skipped. The
+so it is not available with [selected ranges](segments.md) or streaming. The
 preview does not show it.
+
+## Video encoder
+
+**Video Encoder** (**Advanced** view, `--video-encoder`) picks where the video is
+encoded. **GPU** is fast. When the graphics card can't encode the chosen codec,
+Jasna uses the CPU instead and says so in the log. **CPU** (x264, x265, SVT-AV1)
+is slower but works on every PC.
+
+```bash
+jasna --input in.mp4 --output out.mkv --video-encoder cpu
+```
+
+With the CPU encoder, [selected ranges](segments.md) re-encode the whole video,
+and LTX ranges can't be used. Custom Args written for the GPU encoder are not
+used when Jasna falls back to the CPU.
 
 ## Encoder quality and custom settings
 

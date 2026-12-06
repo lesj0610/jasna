@@ -6,6 +6,10 @@ from typing import get_args
 from jasna import __version__
 from jasna.cli_help import CLI_HELP
 from jasna.session_config import (
+    DEFAULT_DEINTERLACE,
+    DEFAULT_RETARGET_HIGH_FPS,
+    DeinterlaceName,
+    RetargetHighFpsName,
     DEFAULT_DETECTION_MODEL_NAME,
     DEFAULT_MAX_CLIP_SIZE,
     DEFAULT_MAX_DETECTION_GAP,
@@ -33,10 +37,10 @@ from jasna.session_config import (
     UPSCALE_DLSS5_DEFAULT_INTENSITY,
     UPSCALE_DLSS5_DEFAULT_PRESET,
     UPSCALE_DLSS5_DEFAULT_STYLE,
-    UPSCALE_HEIGHTS,
     UPSCALE_RTX_DEFAULT_DEBLUR,
     UPSCALE_RTX_DEFAULT_DENOISE,
     UPSCALE_RTX_DEFAULT_QUALITY,
+    CodecName,
     Dlss5PresetName,
     Dlss5StyleName,
     LtxModelName,
@@ -45,6 +49,7 @@ from jasna.session_config import (
     RtxLevelName,
     RtxQualityName,
     UpscaleModelName,
+    VideoEncoderName,
 )
 
 
@@ -56,6 +61,7 @@ CLI_RESTORATION_MODELS: dict[str, tuple[RestorationModelName, LtxModelName]] = {
     "ltx-4step": ("ltx", "distilled4"),
     "ltx-8step": ("ltx", "distilled"),
     "ltx-undistilled": ("ltx", "undistilled"),
+    "none": ("none", LTX_DEFAULT_MODEL),
 }
 
 class _ShortErrorParser(argparse.ArgumentParser):
@@ -65,6 +71,7 @@ class _ShortErrorParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = _ShortErrorParser(prog="jasna")
     parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--update", action="store_true", help=CLI_HELP["update"])
     parser.add_argument("--benchmark", action="store_true", help=CLI_HELP["benchmark"])
     parser.add_argument("--input", required=False, type=str, default=None, help=CLI_HELP["input"])
     parser.add_argument(
@@ -82,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
             CLI_HELP["output_pattern"]
         ),
     )
+    parser.add_argument("--scan-output", type=str, default=None, help=CLI_HELP["scan_output"])
     parser.add_argument(
         "--working-directory",
         type=str,
@@ -89,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=CLI_HELP["working_directory"],
     )
     parser.add_argument("--batch-size", type=int, default=None)
-    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--device", type=str, default="cuda:0", help=CLI_HELP["device"])
     parser.add_argument(
         "--fp16",
         default=True,
@@ -156,6 +164,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=CLI_HELP["ltx_fast"],
     )
     restoration.add_argument(
+        "--ltx-previous-models",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help=CLI_HELP["ltx_previous_models"],
+    )
+    restoration.add_argument(
         "--ltx-trial",
         default=False,
         action=argparse.BooleanOptionalAction,
@@ -164,7 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
     restoration.add_argument(
         "--ltx-auto-split",
         type=float,
-        default=None,
+        default=0,
         metavar="PERCENT",
         help=CLI_HELP["ltx_auto_split"],
     )
@@ -300,7 +314,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--upscale-height",
         type=int,
         default=DEFAULT_UPSCALE_HEIGHT,
-        choices=list(UPSCALE_HEIGHTS),
         help=CLI_HELP["upscale_height"],
     )
     upscale.add_argument(
@@ -448,6 +461,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=CLI_HELP["stream"],
     )
     streaming.add_argument(
+        "--stream-host",
+        type=str,
+        default="0.0.0.0",
+        help=CLI_HELP["stream_host"],
+    )
+    streaming.add_argument(
         "--stream-port",
         type=int,
         default=8765,
@@ -470,8 +489,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--codec",
         type=lambda value: str(value).lower(),
         default=None,
-        choices=["hevc", "h264", "av1"],
+        choices=list(get_args(CodecName)),
         help=CLI_HELP["codec"],
+    )
+    encoding.add_argument(
+        "--video-encoder",
+        choices=get_args(VideoEncoderName),
+        default="gpu",
+        help=CLI_HELP["video_encoder"],
     )
     encoding.add_argument(
         "--cq",
@@ -500,11 +525,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     encoding.add_argument(
+        "--deinterlace",
+        type=str,
+        default=DEFAULT_DEINTERLACE,
+        choices=list(get_args(DeinterlaceName)),
+        help=CLI_HELP["deinterlace"],
+    )
+    encoding.add_argument(
         "--retarget-high-fps",
-        action="store_true",
-        help=(
-            CLI_HELP["retarget_high_fps"]
-        ),
+        type=str,
+        default=DEFAULT_RETARGET_HIGH_FPS,
+        choices=list(get_args(RetargetHighFpsName)),
+        help=CLI_HELP["retarget_high_fps"],
     )
     encoding.add_argument(
         "--frame-generation",
@@ -568,7 +600,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 LTX_ONLY_ARG_DESTS = (
     "ltx_fast", "ltx_large_canvas", "ltx_overlap", "ltx_vae_encoder", "ltx_vae_decoder", "ltx_seed", "ltx_trial",
-    "ltx_auto_split",
+    "ltx_auto_split", "ltx_previous_models",
 )
 
 BASICVSRPP_ONLY_ARG_DESTS = ("compile_basicvsrpp",)
+
+# Options that only matter when a restoration model finds and restores mosaics.
+RESTORATION_ONLY_ARG_DESTS = (
+    "restoration_model_path", "max_clip_size", "temporal_overlap", "denoise", "secondary_restoration",
+    "rtx_scale", "rtx_quality", "rtx_denoise", "rtx_deblur",
+    "tvai_ffmpeg_path", "tvai_model", "tvai_scale", "tvai_args", "tvai_workers", "tvai_denoise",
+    "detection_model", "detection_model_path", "detection_score_threshold", "max_detection_gap",
+    "min_detection_duration", "scene_detection", "vr_mode",
+)

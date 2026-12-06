@@ -7,7 +7,7 @@
 修复区域可能会有一些噪点。**降噪强度**（`--denoise low|medium|high`）只清理
 修复区域。画面的其余部分不会改变。请从 `low` 开始，噪点仍然明显时再调高。
 
-使用 LTX 时，只用于**仅大马赛克用 LTX** 中由 BasicVSR++ 修复的部分。
+使用 LTX 时，只用于**仅大马赛克用 LTX** 中的小马赛克。
 
 ## 检测稳定性
 
@@ -36,11 +36,16 @@
 每两帧处理一帧，并保存为 30（或 29.97）FPS。工作量减半。音频和速度保持正确。
 其他帧率不会改变。
 
+- **自动**（`auto`，默认）：仅在使用 LTX 时，最能节省时间。
+- **始终**（`on`）：所有模型。
+- **从不**（`off`）：保持原帧率。
+
 ```bash
-jasna --input input.mp4 --output output.mp4 --retarget-high-fps
+jasna --input input.mp4 --output output.mp4 --retarget-high-fps off
 ```
 
-不能与[选定区间](segments.md)或流媒体一起使用。
+使用[选定区间](segments.md)时，自动会保持原帧率，且不能选择始终。
+不能用于流媒体。帧率翻倍的[去隔行](#隔行视频)会保留所有帧。
 
 ## 处理过程中即可播放（fMP4）
 
@@ -53,6 +58,22 @@ jasna --input input.mp4 --output output.mp4 --fmp4
 
 视频每次增长几秒，任务结束前播放器可能显示错误的时长。只适用于 `.mp4` 和 `.mov`
 输出。不能用于流媒体或[选定区间](segments.md)。
+
+## 隔行视频
+
+老电视、摄像机和 DVD 录像常常是隔行视频：运动的部分会出现细细的梳状条纹。
+处理这类视频时，把**模型**标签页（高级视图）中的**去隔行**（`--deinterlace`）设为 `快速`。
+Jasna 会查看画面本身来找到这类视频（即使文件标记为逐行也能找到），并在读取时去掉条纹，让检测和修复都基于干净的画面。
+默认为 `关闭`。
+
+```bash
+jasna --input old_tape.mkv --output out.mkv --deinterlace fast
+```
+
+`快速，帧率翻倍`（`double`）会把每一场变成一帧：动作更流畅，帧数翻倍（25 fps 变成 50 fps），任务耗时约为两倍。不能与[选定区间](segments.md)一起使用。
+
+普通（逐行）视频不会被改动。选 `快速` 时帧率保持不变。
+检查画面会让任务晚一两秒开始。带有细线移动的电脑图形可能被误判为隔行视频，这时请选 `关闭`。隔行视频不能只修复[选定区间](segments.md)。
 
 ## 色彩 LUT
 
@@ -77,7 +98,8 @@ jasna --input in.mp4 --output out.mkv --sharpen 0.5
 ## 放大整个视频
 
 **放大**标签页中的**放大视频**（`--upscale`）会把整个保存的视频放大并变清晰，而不只是
-修复区域。选择输出高度（`--upscale-height`：1080p、1440p 或 4K），宽度按画面比例变化。
+修复区域。选择输出高度（`--upscale-height`：1080p、1440p、4K，或用**自定义…**输入
+480 到 4320 之间的任意偶数），宽度按画面比例变化。
 已经达到这个高度的视频不会放大。
 
 - **SPAN**（`span`）：快速的 AI 放大。支持 NVIDIA 和 AMD。在 NVIDIA 上，每种新的视频
@@ -95,8 +117,20 @@ jasna --input in.mp4 --output out.mp4 --restoration-model-name ltx --upscale spa
 ```
 
 **强度**（`--upscale-strength`，0–1）调低后会混入普通缩放，画面更柔和自然。BasicVSR++ 和
-LTX 都可以使用。会处理整个视频，所以不能与[选定区间](segments.md)、流媒体或
-`--ltx-auto-split` 一起使用；在应用中会跳过**仅大马赛克用 LTX**。预览中不显示。
+LTX 都可以使用。会处理整个视频，所以不能与[选定区间](segments.md)或流媒体一起使用。预览中不显示。
+
+## 视频编码器
+
+**视频编码器**（**高级**视图，`--video-encoder`）选择在哪里编码视频。**GPU** 速度快。
+显卡无法编码所选编解码器时，Jasna 会改用 CPU，并在日志中说明。**CPU**（x264、x265、
+SVT-AV1）较慢，但任何电脑都能用。
+
+```bash
+jasna --input in.mp4 --output out.mkv --video-encoder cpu
+```
+
+使用 CPU 编码器时，[选定区间](segments.md)也会重新编码整个视频，并且不能使用 LTX 区间。
+改用 CPU 时，为 GPU 编码器写的自定义参数不会生效。
 
 ## 编码器质量与自定义设置
 

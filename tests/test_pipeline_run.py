@@ -1,6 +1,8 @@
+import re
 import threading
 from contextlib import ExitStack
 from fractions import Fraction
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -8,16 +10,17 @@ import pytest
 import torch
 from av.video.reformatter import Colorspace as AvColorspace
 
-from factories import FakeFrameGeneration, make_pipeline, pass_context, primary_result, video_metadata
+from factories import FakeFrameGeneration, make_pipeline, pass_context, primary_result, session_config, video_metadata
 from jasna import pipeline_threads
 from jasna.accelerator import AcceleratorVendor
 from jasna.crop_buffer import RawCrop
 from jasna.media.encoder_settings import AMF_MIN_SIZE
 from jasna.media.probe import UnsupportedVideoError
-from jasna.pipeline import Pipeline
+from jasna.pipeline import NoFramesWrittenError, Pipeline
 from jasna.pipeline_items import ClipRestoreItem, FrameMeta, SENTINEL
 from jasna.pipeline_threads import earliest_blocking_seqs, run_async_secondary, starvation_action
 from jasna.restorer.restoration_pipeline import RestorationPipeline
+from jasna.session_factory import NOTHING_TO_DO, RestorationSession
 from jasna.tracking.clip_tracker import TrackedClip
 
 
@@ -163,10 +166,16 @@ def _run(pipeline, *, metadata=None, frames=None, decode_error=None, encode=None
     source = _reader(frames, decode_error)
     blend = _reader(frames)
     reader_cls = MagicMock(side_effect=[source, blend])
-    encoder = MagicMock()
-    encoder.encode.side_effect = encode
+    encoder = MagicMock(frames_encoded=0, output_fps=Fraction(24))
+
+    def encode_frame(frame, pts):
+        encoder.frames_encoded += 1
+        if encode is not None:
+            encode(frame, pts)
+
+    encoder.encode.side_effect = encode_frame
     with ExitStack() as stack:
-        stack.enter_context(patch("jasna.pipeline.get_video_meta_data", return_value=metadata or _fake_metadata()))
+        stack.enter_context(patch("jasna.pipeline.restoration_metadata", return_value=metadata or _fake_metadata()))
         stack.enter_context(patch("jasna.pipeline_threads.VideoReader", reader_cls))
         encoder_cls = stack.enter_context(patch("jasna.pipeline.VideoEncoder", return_value=encoder))
         stack.enter_context(patch("jasna.pipeline_threads.process_frame_batch", side_effect=_detect_one_clip))
@@ -192,9 +201,23 @@ def test_run_blends_restored_mosaic_into_the_encoded_frames(secondary):
     assert progress.call_args.args[0] == 100.0
 
 
-def test_run_encodes_nothing_for_an_empty_video():
-    _, _, encoder = _run(_pipeline())
-    encoder.encode.assert_not_called()
+def test_a_run_that_reads_no_frame_fails():
+    pipeline = _pipeline()
+
+    with pytest.raises(NoFramesWrittenError):
+        _run(pipeline)
+
+    assert not pipeline.completed
+
+
+@pytest.mark.parametrize(("stated_frames", "warned"), [(2, False), (26, False), (27, True)])
+def test_a_run_warns_when_it_wrote_over_a_second_less_than_the_container_states(caplog, stated_frames, warned):
+    pipeline = _pipeline()
+
+    _run(pipeline, metadata=video_metadata(fps=24, num_frames=stated_frames), frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert pipeline.completed
+    assert (f"Wrote 2 of {stated_frames} frames" in caplog.text) is warned
 
 
 @pytest.mark.parametrize(
@@ -261,7 +284,7 @@ def test_run_fails_promptly_when_blend_encode_dies_while_secondary_is_blocked():
             raised.append(exc)
 
     with (
-        patch("jasna.pipeline.get_video_meta_data", return_value=_fake_metadata()),
+        patch("jasna.pipeline.restoration_metadata", return_value=_fake_metadata()),
         patch("jasna.pipeline_threads.VideoReader", reader_cls),
         patch("jasna.pipeline.VideoEncoder"),
         patch("jasna.pipeline_threads.process_frame_batch", side_effect=fake_process_batch),
@@ -308,12 +331,36 @@ def test_retarget_high_fps_halves_the_rate_for_readers_encoder_and_progress():
     metadata = video_metadata(fps=60, num_frames=5)
 
     with patch("jasna.pipeline.Progressbar") as progress_cls:
-        reader_cls, encoder_cls, _ = _run(_pipeline(retarget_high_fps=True), metadata=metadata)
+        reader_cls, encoder_cls, _ = _run(
+            _pipeline(retarget_high_fps="on"), metadata=metadata, frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8)
+        )
 
     assert [call.kwargs["frame_stride"] for call in reader_cls.call_args_list] == [2, 2]
     assert encoder_cls.call_args.kwargs["output_fps"] == Fraction(30, 1)
     assert progress_cls.call_args.kwargs["total_frames"] == 3
     assert progress_cls.call_args.kwargs["video_fps"] == 30.0
+
+
+def test_double_rate_deinterlacing_keeps_every_field_when_60_fps_is_retargeted():
+    from jasna.media.probe import field_rate_metadata
+
+    fields = field_rate_metadata(video_metadata(fps=30, num_frames=5, interlaced_field_order="tff"))
+
+    reader_cls, encoder_cls, _ = _run(
+        _pipeline(retarget_high_fps="on", deinterlace="double"), metadata=fields, frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8)
+    )
+
+    assert [call.kwargs["frame_stride"] for call in reader_cls.call_args_list] == [1, 1]
+    assert encoder_cls.call_args.kwargs["output_fps"] == Fraction(60, 1)
+
+
+@pytest.mark.parametrize(("field_order", "recorded"), [(None, "off"), ("tff", "fast")], ids=["progressive", "interlaced"])
+def test_the_settings_tag_records_the_deinterlacing_that_ran(field_order, recorded):
+    metadata = video_metadata(interlaced_field_order=field_order)
+
+    _, encoder_cls, _ = _run(_pipeline(deinterlace="fast"), metadata=metadata, frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert encoder_cls.call_args.kwargs["settings"]["output"]["deinterlace"] == recorded
 
 
 def test_frame_generation_doubles_the_frames_and_rate_before_the_encoder():
@@ -324,6 +371,57 @@ def test_frame_generation_doubles_the_frames_and_rate_before_the_encoder():
     assert encoder_cls.call_args.kwargs["frame_generation"] is True
     assert [call.args[1] for call in encoder.encode.call_args_list] == [0, 1, 2, 3]
     assert generator.calls == 1 and generator.closed
+
+
+def _pipeline_without_restoration_model(*, source_metadata=None, **overrides) -> Pipeline:
+    return Pipeline(
+        config=session_config(
+            restoration_model_name="none", restoration_model_path=None, batch_size=2, disable_progress=True, **overrides
+        ),
+        session=RestorationSession(device=torch.device("cpu"), restoration_pipeline=None, log_callback=None),
+        input_video=Path("in.mp4"),
+        output_video=Path("out.mkv"),
+        progress_callback=None,
+        segments=None,
+        splice_plan=None,
+        source_metadata=source_metadata,
+    )
+
+
+def test_a_job_without_a_restoration_model_generates_frames_and_restores_no_mosaic():
+    generator = FakeFrameGeneration(lambda previous, current: previous)
+    pipeline = _pipeline_without_restoration_model(frame_generation="2x")
+    with patch("jasna.frame_generation.RtxFrameGeneration", return_value=generator):
+        _, _, encoder = _run(pipeline, frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    encoded = [call.args for call in encoder.encode.call_args_list]
+    assert [pts for _, pts in encoded] == [0, 1, 2, 3]
+    assert all(frame.max() == 0 for frame, _ in encoded), "a mosaic was restored"
+    assert pipeline.detection_model is None
+    assert pipeline.completed
+
+
+def test_a_job_without_a_restoration_model_and_nothing_to_change_is_refused():
+    with pytest.raises(UnsupportedVideoError, match=re.escape(NOTHING_TO_DO)):
+        _run(_pipeline_without_restoration_model(deinterlace="off"))
+
+
+def test_a_job_without_a_restoration_model_that_would_upscale_to_a_smaller_height_says_so():
+    pipeline = _pipeline_without_restoration_model(deinterlace="off", upscale_model="span", upscale_height=720)
+
+    with pytest.raises(UnsupportedVideoError) as refused:
+        _run(pipeline, metadata=video_metadata(video_width=1920, video_height=1080))
+
+    assert str(refused.value) == "Nothing to do: the video is already 1080 px tall, so there is nothing to upscale"
+
+
+def test_a_job_runs_on_the_metadata_its_plan_probed_without_probing_again():
+    planned = video_metadata(interlaced_field_order="tff")
+    pipeline = _pipeline_without_restoration_model(deinterlace="fast", source_metadata=planned)
+
+    _run(pipeline, metadata=video_metadata(), frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert pipeline.completed
 
 
 def test_ltx_loads_frame_generation_only_when_compose_opens_the_writer(tmp_path):
@@ -371,11 +469,10 @@ def test_run_rejects_a_video_too_small_for_the_amd_encoder_before_processing():
     meta.video_width, meta.video_height = AMF_MIN_SIZE["hevc"][0] - 2, 240
 
     with (
-        patch("jasna.pipeline.get_video_meta_data", return_value=meta),
-        patch("jasna.pipeline.vendor_for_device", return_value=AcceleratorVendor.AMD),
+        patch("jasna.pipeline.restoration_metadata", return_value=meta),
         pytest.raises(UnsupportedVideoError, match="AMD video encoder"),
     ):
-        _pipeline().run()
+        _pipeline(encoder_vendor="amd").run()
 
 
 def test_a_failing_gpu_memory_reading_neither_fails_the_job_nor_hides_its_error(caplog):
@@ -387,11 +484,10 @@ def test_a_failing_gpu_memory_reading_neither_fails_the_job_nor_hides_its_error(
 
     with (
         patch("jasna.pipeline.device_used_bytes", unreadable),
-        patch("jasna.pipeline.get_video_meta_data", return_value=meta),
-        patch("jasna.pipeline.vendor_for_device", return_value=AcceleratorVendor.AMD),
+        patch("jasna.pipeline.restoration_metadata", return_value=meta),
         pytest.raises(UnsupportedVideoError, match="AMD video encoder"),
     ):
-        _pipeline().run()
+        _pipeline(encoder_vendor="amd").run()
     assert "NVML: Unknown Error" in caplog.text
 
 

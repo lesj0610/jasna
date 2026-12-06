@@ -75,6 +75,7 @@ def session_config(**overrides) -> SessionConfig:
         ltx_seed=0,
         ltx_fast=False,
         ltx_model="distilled",
+        ltx_previous_models=False,
         ltx_vae_encoder="auto",
         ltx_vae_decoder="auto",
         ltx_trial=False,
@@ -95,9 +96,10 @@ def session_config(**overrides) -> SessionConfig:
         rtx_deblur="none",
         vr_mode="auto",
         codec="hevc",
+        encoder_vendor="nvidia",
         encoder_settings={"cq": 25},
         lut_path=None,
-        retarget_high_fps=False,
+        retarget_high_fps="off",
         frame_generation="none",
         upscale_model="none",
         upscale_height=2160,
@@ -115,6 +117,7 @@ def session_config(**overrides) -> SessionConfig:
         sharpen_strength=0.0,
         tvai_denoise=False,
         decode_backend="auto",
+        deinterlace="fast",
     )
     base.update(overrides)
     return SessionConfig(**base)
@@ -135,7 +138,7 @@ def gui_session_config(settings) -> SessionConfig:
             side_effect=lambda name: GUI_WEIGHTS_DIR / f"{name}.onnx",
         ),
     ):
-        return video_session_config(settings, codec="hevc", encoder_settings={})
+        return video_session_config(settings, codec="hevc", encoder_vendor="nvidia", encoder_settings={})
 
 
 def video_metadata(*, fps: int = 24, num_frames: int = 2, **overrides) -> VideoMetadata:
@@ -174,6 +177,7 @@ def pass_context(**overrides) -> PassContext:
         restoration_pipeline=MagicMock(),
         input_video="fake.mkv",
         decode_backend="auto",
+        deinterlace="fast",
         batch_size=2,
         metadata=video_metadata(),
         seek_ts=None,
@@ -253,16 +257,21 @@ def cli_args(tmp_path: Path, *extra: str, missing: tuple[str, ...] = ()) -> list
 
 @contextmanager
 def cli_environment(pipeline=None):
-    """Passing system checks, no GPU context, no engine builds and a mocked ``Pipeline`` class, which it yields.
-    The root log level ``main`` sets is restored, so later tests still capture warnings."""
+    """Passing system checks (a working GPU encoder too), no GPU context, no engine builds, stdout kept
+    for pytest with ``--output -``, and a mocked ``Pipeline`` class, which it yields. The root log level
+    ``main`` sets is restored, so later tests still capture warnings. CUDA starts first, so the
+    ``CUDA_VISIBLE_DEVICES`` that ``--device`` sets cannot hide this process's GPUs."""
     pipeline_cls = MagicMock(return_value=MagicMock() if pipeline is None else pipeline)
     root_level = logging.getLogger().level
+    torch.cuda.device_count()
     with (
         patch("jasna.main.check_ascii_install_path", return_value=(True, "C:\\fake")),
         patch("jasna.main.check_supported_gpu", return_value=(True, "Fake GPU")),
         patch("jasna.main.check_gpu_driver_version", return_value=(True, "610.18")),
         patch("jasna.main.check_required_executables"),
         patch("jasna.main.check_windows_nvidia_sysmem_fallback_policy", return_value=(True, "OK")),
+        patch("jasna.main.video_stdout"),
+        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=None),
         patch("jasna.accelerator.device_context", side_effect=lambda _device: nullcontext()),
         patch("jasna.engine_compiler.ensure_engines_compiled", return_value=MagicMock(use_basicvsrpp_tensorrt=False)),
         patch("jasna.pipeline.Pipeline", pipeline_cls),
@@ -521,6 +530,44 @@ def write_two_block_wma_source(tmp_path: Path) -> Path:
     return source
 
 
+def write_damaged_wma_source(tmp_path: Path, damaged_packets: tuple[int, ...]) -> Path:
+    """AVI with WMA v2 audio whose audio packets at ``damaged_packets`` are overwritten
+    with 0xFF after their header bytes, so the decoder rejects them as invalid data."""
+    plain = tmp_path / "plain_wma.avi"
+    subprocess.run(
+        [
+            resolve_executable("ffmpeg"), "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=12:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-ar", "44100", "-ac", "1",
+            "-c:v", "mpeg4", "-c:a", "wmav2", str(plain),
+        ],
+        check=True,
+    )
+    source = tmp_path / "damaged_wma.avi"
+    with av.open(str(plain)) as src, av.open(str(source), "w") as dst:
+        video_out = dst.add_stream_from_template(src.streams.video[0])
+        audio_out = dst.add_stream_from_template(src.streams.audio[0])
+        audio_index = 0
+        for packet in src.demux():
+            if not packet.size:
+                continue
+            if packet.stream.type == "audio":
+                if audio_index in damaged_packets:
+                    data = bytes(packet)
+                    damaged = av.Packet(data[:2] + b"\xff" * (len(data) - 2))
+                    damaged.pts, damaged.dts = packet.pts, packet.dts
+                    damaged.time_base, damaged.duration = packet.time_base, packet.duration
+                    damaged.is_keyframe = True
+                    packet = damaged
+                audio_index += 1
+                packet.stream = audio_out
+            else:
+                packet.stream = video_out
+            dst.mux(packet)
+    return source
+
+
 def _length_prefixed_units(data: bytes) -> list[bytes]:
     units, offset = [], 0
     while offset + 4 <= len(data):
@@ -762,6 +809,24 @@ def write_transport_stream_with_empty_end(path: Path) -> Path:
     return path
 
 
+def write_cut_short_source(path: Path, *, kept_frame_data: float) -> Path:
+    """Four-second 12 fps H.264 MP4 (48 frames) with its index first, cut after ``kept_frame_data`` of its
+    frame data, like an unfinished download: the container still states all 48 frames."""
+    subprocess.run(
+        [
+            resolve_executable("ffmpeg"), "-y", "-loglevel", "error",
+            # 384 px wide: the narrowest frame hevc_amf encodes.
+            "-f", "lavfi", "-i", "testsrc2=size=384x256:rate=12:duration=4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path),
+        ],
+        check=True,
+    )
+    data = path.read_bytes()
+    frame_data_start = data.index(b"mdat") + 4
+    path.write_bytes(data[: frame_data_start + int((len(data) - frame_data_start) * kept_frame_data)])
+    return path
+
+
 def creation_times(path: Path) -> list[datetime]:
     """Every ``creation_time`` tag of ``path``: its container's, then its streams'."""
     with av.open(str(path)) as container:
@@ -910,16 +975,16 @@ class NullProgressBar:
     def reuse(self, done, frames, windows):
         self.n += done
 
-    def window(self, canvas):
+    def window(self, canvas, frames):
         return nullcontext()
 
     def waiting(self):
         return nullcontext()
 
-    def windows_done(self, canvas, count):
+    def windows_done(self, canvas, work):
         pass
 
-    def track(self, canvas, steps):
+    def track(self, canvas, frames, steps):
         return self.update
 
     def __enter__(self):
@@ -929,14 +994,14 @@ class NullProgressBar:
         return False
 
 
-def track_plan(windows, *, window_hop: int = 3):
-    """An LTX ``TrackPlan`` of track 0 from frame 0 to the end of its last window, with no
+def track_plan(windows, *, window_hop: int = 3, restorer: str = "ltx"):
+    """A ``TrackPlan`` of track 0 from frame 0 to the end of its last window, with no
     polygons and the track owning every frame."""
     from jasna.ltx.plan import TrackPlan
 
     windows = tuple(windows)
     frames = max(window.stop for window in windows)
-    return TrackPlan(0, 0, ((),) * frames, (1.0,) * frames, windows, window_hop)
+    return TrackPlan(0, 0, ((),) * frames, (1.0,) * frames, windows, window_hop, restorer)
 
 
 def ltx_block_weights(dim: int, heads: int, generator: torch.Generator, linear_weights=None) -> dict[str, torch.Tensor]:
@@ -1007,3 +1072,42 @@ def _mark_sparse(stream) -> None:
     if not ctypes.windll.kernel32.DeviceIoControl(wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno())), fsctl_set_sparse,
                                                   None, 0, None, 0, ctypes.byref(returned), None):
         raise ctypes.WinError()
+
+
+def write_interlaced_source(path: Path, field_order: str, *, coded_interlaced: bool) -> Path:
+    """Two seconds of a moving test pattern woven from 50 fields a second into 25 frames,
+    ``field_order`` "tff" or "bff" first. ``coded_interlaced`` encodes it as interlaced H.264 with
+    that field order in the stream and every frame; otherwise the combed frames are encoded and
+    flagged as progressive, as in many re-encoded videos."""
+    top = field_order == "tff"
+    interlace_flags = ["-flags", "+ilme+ildct", "-top", "1" if top else "0"] if coded_interlaced else []
+    subprocess.run(
+        [
+            resolve_executable("ffmpeg"), "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=384x256:rate=50:duration=2",
+            "-vf", f"tinterlace=mode={'interleave_top' if top else 'interleave_bottom'},setfield={field_order if coded_interlaced else 'prog'}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "12", *interlace_flags, str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+def widgets_of(widget, kind) -> list:
+    """``widget`` and its descendants that are a ``kind``, in tree order."""
+    found = [widget] if isinstance(widget, kind) else []
+    for child in widget.winfo_children():
+        found += widgets_of(child, kind)
+    return found
+
+
+def label_texts(widget) -> list[str]:
+    """The text of every CTkLabel in ``widget`` and its descendants."""
+    import customtkinter as ctk
+
+    return [label.cget("text") for label in widgets_of(widget, ctk.CTkLabel)]
+
+
+def pick(menu, value: str) -> None:
+    """Choose ``value`` in a ``ValueOptionMenu`` the way a click in its dropdown does: shown, then passed to its command."""
+    menu._dropdown_callback(menu._value_to_label[value])

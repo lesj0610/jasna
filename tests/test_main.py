@@ -14,6 +14,7 @@ from factories import cli_args, cli_environment, cli_image_models, run_cli, writ
 from jasna.cli_parser import build_parser
 from jasna.main import batch_size_from_args, stop_on_termination_signals
 from jasna.media.probe import UnsupportedVideoError
+from jasna.pipeline import NoFramesWrittenError
 from jasna.post_export_action import PostExportVideoCommandError
 from jasna.restorer.denoise import DenoiseStrength
 
@@ -53,8 +54,9 @@ def rocm_process_env(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "7.15.26333")
     monkeypatch.setattr(torch.backends.cuda, "enable_flash_sdp", lambda on: None)
     monkeypatch.setattr(torch.backends.cuda, "enable_mem_efficient_sdp", lambda on: None)
-    for name in ("MIOPEN_FIND_MODE", "MIOPEN_DEBUG_CONV_GEMM", "PYTORCH_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF",
-                 "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "PYTORCH_MIOPEN_SUGGEST_NHWC"):
+    for name in ("MIOPEN_FIND_MODE", "MIOPEN_DEBUG_CONV_GEMM", "MIOPEN_DEBUG_CONV_DIRECT_NAIVE_CONV_FWD",
+                 "PYTORCH_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL",
+                 "PYTORCH_MIOPEN_SUGGEST_NHWC"):
         monkeypatch.delenv(name, raising=False)
     return lambda: os.environ.get("MIOPEN_FIND_MODE")
 
@@ -159,6 +161,22 @@ def test_encoder_settings_default_per_codec_and_parse_typed_values(tmp_path, arg
     assert _config(tmp_path, *args).encoder_settings == encoder_settings
 
 
+@pytest.mark.parametrize(("codec", "name"), [("ffv1", "FFV1"), ("prores", "ProRes")])
+def test_codecs_for_editing_run_on_the_cpu_without_a_cq(tmp_path, capsys, codec, name):
+    config = _config(tmp_path, "--codec", codec)
+
+    assert (config.encoder_vendor, config.encoder_settings) == ("cpu", {})
+    with pytest.raises(SystemExit):
+        _config(tmp_path, "--codec", codec, "--cq", "20")
+    assert f"{name} has a fixed quality and takes no CQ" in capsys.readouterr().err
+
+
+def test_cpu_video_encoder_reaches_the_job_with_its_own_crf_default(tmp_path):
+    config = _config(tmp_path, "--video-encoder", "cpu")
+
+    assert (config.encoder_vendor, config.encoder_settings) == ("cpu", {"cq": 22})
+
+
 @pytest.mark.parametrize(
     ("args", "error"),
     [
@@ -214,15 +232,36 @@ def test_the_session_is_closed_after_the_job(tmp_path, failure):
     close.assert_called_once()
 
 
-def test_unsupported_video_exits_1_with_its_reason(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (UnsupportedVideoError("yuv422 unsupported"), "yuv422 unsupported"),
+        (NoFramesWrittenError(), "No video frames could be read from the input"),
+    ],
+    ids=["unsupported", "no-frames"],
+)
+def test_a_video_that_cannot_be_restored_exits_1_with_its_reason(tmp_path, capsys, error, reason):
     pipeline = MagicMock()
-    pipeline.run.side_effect = UnsupportedVideoError("yuv422 unsupported")
+    pipeline.run.side_effect = error
 
     with pytest.raises(SystemExit) as exit_info:
         run_cli(cli_args(tmp_path), pipeline=pipeline)
 
     assert exit_info.value.code == 1
-    assert "yuv422 unsupported" in capsys.readouterr().out
+    assert f"Error processing in.mp4: {reason}" in capsys.readouterr().out
+
+
+def test_a_model_the_license_lacks_exits_1_with_its_message_and_no_traceback(tmp_path, capsys):
+    from jasna.protection import ModelNotLicensedError
+
+    pipeline = MagicMock()
+    pipeline.run.side_effect = ModelNotLicensedError("Your key does not include 'ltx-2.5-v4'.")
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_cli(cli_args(tmp_path), pipeline=pipeline)
+
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().err.splitlines()[-1:] == ["Your key does not include 'ltx-2.5-v4'."]
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +353,24 @@ def test_unsupported_video_is_skipped_and_the_folder_continues(tmp_path, capsys)
     assert "Error processing a_vr.mp4: yuv422 unsupported" in capsys.readouterr().out
 
 
+def test_a_video_without_readable_frames_fails_the_folder_after_the_rest(tmp_path, capsys):
+    unreadable, restored = MagicMock(), MagicMock()
+    unreadable.run.side_effect = NoFramesWrittenError()
+
+    with (
+        cli_environment() as pipeline_cls,
+        patch("sys.argv", ["jasna", *_folder_args(tmp_path, ["a.mp4", "b.mp4"])]),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        pipeline_cls.side_effect = [unreadable, restored]
+        from jasna.main import main
+        main()
+
+    assert exit_info.value.code == 1
+    restored.run.assert_called_once()
+    assert "Error processing a.mp4: No video frames could be read" in capsys.readouterr().out
+
+
 # ---------------------------------------------------------------------------
 # Streaming
 # ---------------------------------------------------------------------------
@@ -321,7 +378,7 @@ def test_unsupported_video_is_skipped_and_the_folder_continues(tmp_path, capsys)
 @contextmanager
 def _stream_server(videos=()):
     """An HLS server mock whose player uploads ``videos`` and then stops; yields it and run_streaming."""
-    server = MagicMock()
+    server = MagicMock(host="127.0.0.1")
     server.wait_for_video.side_effect = [*videos, KeyboardInterrupt]
     with (
         patch("jasna.streaming.HlsStreamingServer", return_value=server) as server_cls,
@@ -352,10 +409,23 @@ def test_streaming_opens_the_player_unless_told_not_to(tmp_path, with_input, no_
     argv += ["--input", cli_args(tmp_path)[1]] if with_input else []
     argv += ["--no-browser"] if no_browser else []
 
-    with _stream_server(), patch("webbrowser.open") as open_browser:
+    with _stream_server() as (_, server, _), patch("webbrowser.open") as open_browser:
         run_cli(argv)
 
-    assert open_browser.call_args_list == ([(("http://localhost:8888/",),)] if opened else [])
+    assert open_browser.call_args_list == ([((server.page_url,),)] if opened else [])
+
+
+@pytest.mark.parametrize(
+    ("host_args", "warned"), [([], True), (["--stream-host", "127.0.0.1"], False)], ids=["default", "this-pc"]
+)
+def test_streaming_warns_when_other_devices_can_open_the_player(tmp_path, capsys, host_args, warned):
+    argv = ["--stream", "--input", cli_args(tmp_path)[1], *_model_args(tmp_path), "--no-browser",
+            "--stream-port", "0", *host_args]
+
+    with patch("jasna.streaming_pipeline.run_streaming"):
+        run_cli(argv)
+
+    assert ("--stream-host 127.0.0.1" in capsys.readouterr().out) == warned
 
 
 def test_serverless_streaming_restores_each_uploaded_video(tmp_path):

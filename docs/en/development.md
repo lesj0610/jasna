@@ -162,15 +162,14 @@ native ARM64 FFmpeg 8 on `PATH` (e.g. the `winarm64` builds from
 uv python install 3.13
 uv venv --python 3.13 .venv
 .venv\Scripts\activate
-uv pip install torch==2.14.0+cu134 torchvision==0.29.0+cu134 --extra-index-url https://pypi.nvidia.com/nvtorch_oot
-uv pip install -e . --extra-index-url https://pypi.nvidia.com/nvtorch_oot
-uv pip install triton-windows==3.8.0.post29
+uv pip install -e .[nvidia] --extra-index-url https://pypi.nvidia.com/nvtorch_oot
 ```
 
-Do not use `.[nvidia]` here: `tensorrt`, `torch-tensorrt` and `python_vali`
-have no `win_arm64` wheels at all, and `torch` for `win_arm64` comes from
-NVIDIA's index above. `triton-windows` is installed on its own because
-3.8.0.post29 is the release with a `win_arm64` wheel. Check:
+The `nvidia` extra carries `win_arm64` markers: `torch`/`torchvision` resolve to
+the `+cu134` builds from NVIDIA's index above and `triton-windows` to
+3.8.0.post29; `tensorrt`, `torch-tensorrt`, `nvidia-vfx` and `python_vali` are
+excluded because they have no `win_arm64` wheels at all. OpenCV stays on 5.1
+everywhere; 5.1.0.95 is the first release with a `win_arm64` wheel. Check:
 
 ```powershell
 python -c "import torch; print(torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))"
@@ -290,7 +289,8 @@ median of three runs, with `--max-clip-size 180 --temporal-overlap 15
 change touches decode, encode or pixel formats; H.264 hides decode differences.
 
 ```bash
-scripts/run_benchmarks.sh benchmarks/scratch [--codecs] [--scan]       # ~8 min
+PYTHON=python scripts/run_benchmarks.sh benchmarks/scratch             # ~8 min
+# Add --codecs for extra codecs or --scan for the GUI mosaic scan.
 P=python   # the venv Python with jasna installed
 $P scripts/benchmark_decode_backends.py --backends vali pyav-hw pyav-sw   # e2e per decoder
 $P scripts/benchmark_scan_backends.py --backends vali                     # GUI mosaic scan
@@ -308,8 +308,12 @@ The second encode line decides a GPU's entry in `ENCODER_HEADS`
 the fastest `kitchenN` beats the bf16 encoder (`eager+cl3d+compile`) with
 latents no further from `fp32`. The third line then prints the entry's
 `triton_convs`: the head convs where the Triton conv beats kitchen, each with
-its fastest launch; keep it if `shipped` gets faster without moving further
-from `fp32`. Both need only `model_weights/ltx-restore/vae.safetensors`.
+its fastest launch. Add `--verify` to that command to compare candidate heads
+with the kitchen head on the sample clip at both canvas sizes. It selects
+the fastest candidate that beats the kitchen head at both sizes and stays
+within the FP32 error tolerance. The encode benchmark and this verification
+use `model_weights/ltx-restore/vae.safetensors` and the checked-in
+`assets/test_clip1_1080p.mp4` by default.
 
 `scripts/bench_common.py` holds what the benchmark scripts share: the RAM/VRAM
 sampler (VRAM through `nvidia-smi`, so AMD runs report 0), frame counts, GPU

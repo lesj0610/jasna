@@ -1,10 +1,11 @@
-"""Processing settings section: clip length, overlap, denoise, video decoder and GPU precision."""
+"""Processing settings section: clip length, overlap, denoise, deinterlacing, video decoder and GPU precision."""
 
 from typing import get_args
 
 import customtkinter as ctk
 
 from jasna.accelerator import AcceleratorVendor
+from jasna.gui.gpu_support import decode_backends
 from jasna.gui.icons import CompactSwitch
 from jasna.gui.locales import t
 from jasna.gui.settings_sections.widgets import (
@@ -17,21 +18,13 @@ from jasna.gui.settings_sections.widgets import (
     set_widgets_enabled,
 )
 from jasna.gui.theme import Colors, Sizing
-from jasna.session_config import DecodeBackendName, DenoiseStrengthName
+from jasna.session_config import DeinterlaceName, DenoiseStrengthName
 
 # The sub-engines no longer depend on the clip length, so a long clip costs
 # activation memory only — high values stay usable on a large GPU.
 MIN_CLIP_SIZE = 10
 MAX_CLIP_SIZE = 720
 CLIP_SIZE_STEP = 10
-
-
-def decode_backends(vendor: AcceleratorVendor | None) -> tuple[DecodeBackendName, ...]:
-    """The decoders this GPU can use (all until it is known): VALI is NVIDIA only, and on AMD the
-    FFmpeg hardware decoder is what Auto uses anyway."""
-    if vendor in (None, AcceleratorVendor.NVIDIA):
-        return get_args(DecodeBackendName)
-    return ("auto", "pyav-sw")
 
 
 class ProcessingSection:
@@ -78,6 +71,16 @@ class ProcessingSection:
         )
         self._widgets["max_clip_size"].pack(side="right", padx=(0, 8))
 
+        deinterlace_row = ctk.CTkFrame(inner, fg_color="transparent")
+        add_setting_label(deinterlace_row, "deinterlace")
+        self._widgets["deinterlace"] = option_menu(
+            deinterlace_row,
+            {mode: t(f"deinterlace_{mode}") for mode in get_args(DeinterlaceName)},
+            lambda _value: self._on_modified(),
+            width=120,
+        )
+        self._widgets["deinterlace"].pack(side="right")
+
         decode_row = ctk.CTkFrame(inner, fg_color="transparent")
         add_setting_label(decode_row, "decode_backend")
         self._decode_backends = decode_backends(None)
@@ -98,6 +101,7 @@ class ProcessingSection:
             Row(overlap_row, row_gap, "advanced", "standard"),
             Row(denoise_row, row_gap, "advanced", "standard"),
             Row(clip_row, row_gap, "advanced", "standard"),
+            Row(deinterlace_row, row_gap, "advanced"),
             Row(decode_row, row_gap, "expert"),
             Row(self._toggles_row, row_gap, "expert"),
         ]
@@ -132,7 +136,7 @@ class ProcessingSection:
     def set_enabled(self, enabled: bool) -> None:
         set_widgets_enabled(
             (self._widgets[key] for key in (
-                "temporal_overlap", "denoise_strength", "max_clip_size", "decode_backend", "fp16_mode", "compile_basicvsrpp"
+                "temporal_overlap", "denoise_strength", "max_clip_size", "deinterlace", "decode_backend", "fp16_mode", "compile_basicvsrpp"
             )),
             enabled,
         )
@@ -153,6 +157,7 @@ class ProcessingSection:
         self._widgets["denoise_strength"].set_value(preset.denoise_strength)
         self._widgets["max_clip_size"].set(preset.max_clip_size)
         self._widgets["max_clip_size_val"].configure(text=str(preset.max_clip_size))
+        self._widgets["deinterlace"].set_value(preset.deinterlace)
         self._set_decode_backend(preset.decode_backend)
         self._widgets["fp16_mode"].set(preset.fp16_mode)
         self._widgets["compile_basicvsrpp"].set(preset.compile_basicvsrpp)
@@ -162,6 +167,7 @@ class ProcessingSection:
             "temporal_overlap": int(self._widgets["temporal_overlap"].get()),
             "denoise_strength": self._widgets["denoise_strength"].get_value(),
             "max_clip_size": self.max_clip_size(),
+            "deinterlace": self._widgets["deinterlace"].get_value(),
             "decode_backend": self._widgets["decode_backend"].get_value(),
             "fp16_mode": self._widgets["fp16_mode"].get() == 1,
             "compile_basicvsrpp": self._widgets["compile_basicvsrpp"].get() == 1,

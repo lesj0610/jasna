@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import bisect
+import itertools
 import logging
+import math
 import os
 import subprocess
 from dataclasses import dataclass, replace
@@ -13,8 +15,9 @@ from typing import Literal
 import av
 
 from jasna.accelerator import AcceleratorVendor
+from jasna.media.encoder_settings import CODEC_NAMES, GPU_MAX_SIDE
 from jasna.media.frame_rate import resolve_frame_rate_retarget
-from jasna.media.probe import VideoMetadata, resolve_video_start_pts
+from jasna.media.probe import VideoMetadata, resolve_video_start_pts, sampled_frames
 from jasna.media.audio_utils import aac_reencode_args
 from jasna.media.container_utils import (
     CREATION_TIME,
@@ -32,7 +35,6 @@ log = logging.getLogger(__name__)
 
 SUPPORTED_SMART_CODECS = frozenset({"h264", "hevc", "av1"})
 SUPPORTED_SMART_OUTPUTS = frozenset({".mp4", ".mov", ".mkv"})
-_FIELD_ORDER_SAMPLE_POINTS = (0.0, 0.25, 0.5, 0.75)
 _FIELD_ORDER_SAMPLE_FRAMES = 8
 H264_SMART_PROFILES = {
     "baseline": "baseline",
@@ -67,11 +69,6 @@ class KeyframeIndex:
 
     def seconds_for_pts(self, pts: int) -> float:
         return float((int(pts) - self.start_pts) * self.time_base)
-
-    def keyframe_seconds(self) -> tuple[float, ...]:
-        """Keyframe times past the stream start; the lead-in keyframe of an MP4 cut
-        mid-GOP counts as the start, where its render span begins."""
-        return tuple(max(0.0, self.seconds_for_pts(pts)) for pts in self.pts)
 
     @property
     def first_copyable_pts(self) -> int:
@@ -153,6 +150,7 @@ def validate_smart_render(
     output_path: str | Path,
     codec: str,
     retarget_high_fps: bool,
+    encoder_vendor: AcceleratorVendor,
 ) -> str:
     input_codec = canonical_codec(metadata.codec_name)
     output_codec = canonical_codec(codec)
@@ -193,6 +191,16 @@ def validate_smart_render(
         raise SmartRenderCompatibilityError("Smart rendering currently requires progressive video")
     if input_codec == "h264" and metadata.is_10bit:
         raise SmartRenderCompatibilityError("10-bit H.264 smart rendering is not supported")
+    max_side = GPU_MAX_SIDE.get(input_codec)
+    if (
+        max_side is not None
+        and encoder_vendor is not AcceleratorVendor.CPU
+        and max(metadata.video_width, metadata.video_height) > max_side
+    ):
+        raise SmartRenderCompatibilityError(
+            f"GPU {CODEC_NAMES[input_codec]} encoders stop at {max_side} pixels, and this video is "
+            f"{metadata.video_width}x{metadata.video_height}. Restore the whole video instead of parts."
+        )
     if input_codec == "h264" and str(metadata.profile or "").strip().lower() not in H264_SMART_PROFILES:
         raise SmartRenderCompatibilityError(
             f"Smart rendering cannot match H.264 profile {metadata.profile!r}"
@@ -204,12 +212,14 @@ def _sampled_frames_are_progressive(metadata: VideoMetadata) -> bool:
     """A container can flag a progressive stream as interlaced; the frames themselves decide."""
     with av.open(metadata.video_file, metadata_errors="replace") as container:
         stream = container.streams.video[0]
-        for fraction in _FIELD_ORDER_SAMPLE_POINTS:
-            container.seek(metadata.start_pts + int(metadata.duration * fraction / metadata.time_base), stream=stream)
-            for _, frame in zip(range(_FIELD_ORDER_SAMPLE_FRAMES), container.decode(stream)):
-                if frame.interlaced_frame:
-                    return False
-    return True
+        return not any(
+            frame.interlaced_frame
+            for frames in sampled_frames(
+                container, stream, metadata.start_pts, metadata.time_base, metadata.duration,
+                _FIELD_ORDER_SAMPLE_FRAMES,
+            )
+            for frame in frames
+        )
 
 
 def _analyze_packet_reordering(packet_pts: tuple[int, ...] | list[int]) -> tuple[int, bool]:
@@ -287,6 +297,13 @@ def h264_b_frames_over_cap(codec: str, index: KeyframeIndex, vendor: Accelerator
     return canonical_codec(codec) == "h264" and cap is not None and index.max_b_frames > cap
 
 
+def must_reencode_whole_video(codec: str, index: KeyframeIndex, encoder_vendor: AcceleratorVendor) -> bool:
+    """Whether a range job re-encodes the whole video: the CPU encoders are not matched to
+    the source's stream, so their parts cannot sit between copied ones, and neither can the
+    GPU encoder's past its H.264 B-frame cap."""
+    return encoder_vendor is AcceleratorVendor.CPU or h264_b_frames_over_cap(codec, index, encoder_vendor)
+
+
 _H264_SETTINGS_BY_VENDOR = {
     AcceleratorVendor.NVIDIA: _nvenc_h264_settings,
     AcceleratorVendor.AMD: _amf_h264_settings,
@@ -330,7 +347,7 @@ def resolve_smart_encoder_settings(
 
 
 def probe_keyframes(path: str | Path, metadata: VideoMetadata) -> KeyframeIndex:
-    keyframes: list[int] = []
+    keyframe_positions: list[int] = []
     packet_pts: list[int] = []
     previous_dts: int | None = None
     monotonic_dts = True
@@ -360,12 +377,12 @@ def probe_keyframes(path: str | Path, metadata: VideoMetadata) -> KeyframeIndex:
                     length_prefixed=length_prefixed,
                 )
             ):
-                keyframes.append(int(packet.pts))
+                keyframe_positions.append(len(packet_pts) - 1)
         stream_duration = stream.duration
 
+    keyframes = sorted(set(_clean_cut_keyframes(packet_pts, keyframe_positions)))
     if not keyframes:
         raise SmartRenderCompatibilityError("No random-access video keyframes were found")
-    keyframes = sorted(set(keyframes))
     if stream_duration is not None:
         end_pts = start_pts + int(stream_duration)
     else:
@@ -386,6 +403,19 @@ def probe_keyframes(path: str | Path, metadata: VideoMetadata) -> KeyframeIndex:
         uses_b_references=uses_b_references,
         monotonic_dts=monotonic_dts,
     )
+
+
+def _clean_cut_keyframes(packet_pts: list[int], keyframe_positions: list[int]) -> list[int]:
+    """The pts of the keyframes (at ``keyframe_positions`` in decode order) that split the
+    stream in time: every packet decoded before shows earlier, every packet after shows
+    later. A cut at any other keyframe puts a frame into the wrong part (#922)."""
+    shown_before = [-math.inf, *itertools.accumulate(packet_pts, max)]
+    shown_after = [*itertools.accumulate(reversed(packet_pts), min)][::-1] + [math.inf]
+    return [
+        packet_pts[position]
+        for position in keyframe_positions
+        if shown_before[position] < packet_pts[position] < shown_after[position + 1]
+    ]
 
 
 def _dts_in_order(packet: av.Packet, previous_dts: int | None) -> bool:

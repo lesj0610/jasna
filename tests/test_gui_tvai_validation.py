@@ -19,6 +19,13 @@ def test_validate_gui_start_custom_post_export_requires_command() -> None:
     assert t("error_post_export_command_required") in validate_gui_start(settings, [], ltx_available=True)
 
 
+@pytest.mark.parametrize(("height", "refused"), [(1200, False), (1201, True), (0, True)])
+def test_validate_gui_start_refuses_a_custom_upscale_height_out_of_range(height, refused) -> None:
+    settings = AppSettings(secondary_restoration="none", upscale_model="span", upscale_height=height)
+    error = t("error_upscale_height", min=480, max=4320)
+    assert (error in validate_gui_start(settings, [], ltx_available=True)) is refused
+
+
 def test_validate_gui_start_tvai_missing_env_vars(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("TVAI_MODEL_DATA_DIR", raising=False)
     monkeypatch.delenv("TVAI_MODEL_DIR", raising=False)
@@ -93,6 +100,20 @@ def test_validate_gui_start_blocks_ltx_ranges_only_when_ltx_cannot_run() -> None
     ]
 
 
+def test_validate_gui_start_needs_a_restoration_model_for_ranges() -> None:
+    from jasna.gui.models import JobItem
+    from jasna.segments import SegmentRange
+
+    whole = JobItem(path=Path("whole.mp4"))
+    ranged = JobItem(path=Path("cut.mp4"), segments=(SegmentRange(1.0, 2.0),))
+    none = AppSettings(restoration_model="none", secondary_restoration="tvai")
+
+    assert validate_gui_start(none, [whole], ltx_available=False) == []
+    assert validate_gui_start(none, [whole, ranged], ltx_available=True) == [
+        t("error_ranges_need_restoration_model", files="cut.mp4")
+    ]
+
+
 @pytest.mark.parametrize("denoise_strength", ["none", "medium"])
 @pytest.mark.parametrize("secondary_restoration", ["none", "unet-4x", "tvai", "rtx-super-res"])
 @pytest.mark.parametrize(
@@ -101,7 +122,7 @@ def test_validate_gui_start_blocks_ltx_ranges_only_when_ltx_cannot_run() -> None
         ("basicvsrpp", False, True),
         ("basicvsrpp", True, True),
         ("ltx", False, False),
-        ("ltx", True, True),
+        ("ltx", True, False),
     ],
 )
 def test_validate_gui_start_checks_tvai_only_when_the_job_keeps_it(

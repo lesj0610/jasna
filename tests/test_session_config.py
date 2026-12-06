@@ -4,8 +4,9 @@ from dataclasses import replace
 
 import pytest
 
-from factories import GUI_WEIGHTS_DIR, gui_session_config
+from factories import GUI_WEIGHTS_DIR, gui_session_config, video_metadata
 from jasna.engine_paths import default_restoration_model_path
+from jasna.media.probe import field_rate_metadata
 from jasna.gui.models import AppSettings
 from jasna.gui.video_session import build_image_session
 from jasna.cli_parser import build_parser
@@ -23,6 +24,7 @@ def _cli_config(extra_args: list[str] | None = None):
     return _session_config_from_args(
         args,
         codec="hevc",
+        encoder_vendor="nvidia",
         encoder_settings={},
         detection_model_name="rfdetr-v6",
         detection_model_path=GUI_WEIGHTS_DIR / "rfdetr-v6.onnx",
@@ -57,6 +59,15 @@ def test_gui_defaults_match_cli_defaults() -> None:
 
     # The GUI shows its own progress, never the terminal bar.
     assert replace(cli, disable_progress=True) == gui
+    assert build_parser().parse_args(["--input", "a.mp4"]).video_encoder == AppSettings().video_encoder
+
+
+def test_gui_and_cli_map_double_rate_deinterlacing_alike() -> None:
+    cli = _cli_config(["--deinterlace", "double"])
+    gui = gui_session_config(AppSettings(deinterlace="double"))
+
+    assert cli.deinterlace == "double"
+    assert replace(cli, disable_progress=True) == gui
 
 
 def test_gui_image_defaults_match_cli_defaults() -> None:
@@ -80,14 +91,15 @@ def test_gui_config_trims_the_lut_path_and_hides_the_terminal_progress_bar() -> 
     assert gui_session_config(AppSettings(lut_path="   ")).lut_path is None
 
 
-@pytest.mark.parametrize(("secondary", "auto_split", "expected"), [
+@pytest.mark.parametrize(("secondary", "routing", "expected"), [
     ("rtx-super-res", False, "rtx-super-res"),
     ("unet-4x", False, "none"),
     ("tvai", False, "none"),
-    ("unet-4x", True, "unet-4x"),
+    ("unet-4x", True, "none"),
+    ("rtx-super-res", True, "rtx-super-res"),
 ])
-def test_gui_ltx_keeps_only_the_secondary_restoration_it_supports(secondary, auto_split, expected) -> None:
-    settings = AppSettings(restoration_model="ltx", secondary_restoration=secondary, ltx_auto_split=auto_split)
+def test_gui_ltx_keeps_only_the_secondary_restoration_it_supports(secondary, routing, expected) -> None:
+    settings = AppSettings(restoration_model="ltx", secondary_restoration=secondary, ltx_auto_split=routing)
     assert gui_session_config(settings).secondary_restoration == expected
 
 
@@ -102,17 +114,46 @@ def test_gui_image_session_requires_installed_sd15_bundle(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("auto_split", "secondary", "denoise", "expected"),
+    ("routing", "secondary", "denoise", "expected"),
     [
         (False, "rtx-super-res", "none", ()),
         (False, "tvai", "low", ("secondary_restoration", "denoise_strength")),
         (False, "none", "high", ("denoise_strength",)),
-        (True, "unet-4x", "high", ()),
+        (True, "unet-4x", "high", ("secondary_restoration",)),
+        (True, "rtx-super-res", "high", ()),
     ],
 )
-def test_ltx_needs_auto_split_for_options_of_the_basicvsrpp_parts(auto_split, secondary, denoise, expected) -> None:
+def test_ltx_takes_denoise_only_for_routed_mosaics_and_no_basicvsrpp_secondary(routing, secondary, denoise, expected) -> None:
     from jasna.session_config import ltx_unsupported_options
 
     assert ltx_unsupported_options(
-        auto_split=auto_split, secondary_restoration=secondary, denoise_strength=denoise
+        routing=routing, secondary_restoration=secondary, denoise_strength=denoise
     ) == expected
+
+
+@pytest.mark.parametrize(
+    ("mode_args", "model", "keeps_source_rate", "halves"),
+    [
+        ([], "ltx", False, True),
+        ([], "ltx", True, False),
+        ([], "basicvsrpp", False, False),
+        (["--retarget-high-fps", "on"], "basicvsrpp", False, True),
+        (["--retarget-high-fps", "on"], "basicvsrpp", True, True),
+        (["--retarget-high-fps", "off"], "ltx", False, False),
+    ],
+    ids=["default-ltx", "default-ltx-ranges", "default-basicvsrpp", "on", "on-ranges", "off"],
+)
+def test_60_fps_is_reduced_to_30_by_default_only_for_whole_video_ltx(
+    mode_args, model, keeps_source_rate, halves
+) -> None:
+    config = _cli_config([*mode_args, "--restoration-model-name", model])
+
+    assert config.frame_rate(video_metadata(fps=60), keeps_source_rate=keeps_source_rate).active is halves
+
+
+@pytest.mark.parametrize("mode", ["auto", "on"])
+def test_double_rate_deinterlacing_is_never_reduced_to_30_fps(mode) -> None:
+    config = _cli_config(["--retarget-high-fps", mode, "--restoration-model-name", "ltx"])
+    fields = field_rate_metadata(video_metadata(fps=30, interlaced_field_order="tff"))
+
+    assert not config.frame_rate(fields, keeps_source_rate=False).active

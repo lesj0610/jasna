@@ -13,14 +13,21 @@ import psutil
 import torch
 
 from jasna import startup_timing
-from jasna.accelerator import AcceleratorVendor, device_free_bytes, device_used_bytes, vendor_for_device
-from jasna.job_resume import ResumeJob, resume_directory, saved_ltx_work
+from jasna.accelerator import AcceleratorVendor, device_free_bytes, device_used_bytes
+from jasna.job_resume import ResumeJob, checkpoint_output, resume_directory, saved_ltx_work
 from jasna.media.container_utils import MOV_SUFFIXES
 from jasna.media.encoder_options import nvenc_vram_beside_ltx, resolve_encoder_options
 from jasna.media.encoder_settings import require_encodable_size
-from jasna.media.probe import UnsupportedVideoError, get_video_meta_data
-from jasna.media.video_encoder import VideoEncoder
-from jasna.media.frame_rate import FrameRateRetarget, resolve_frame_rate_retarget
+from jasna.media.probe import UnsupportedVideoError, VideoMetadata, restoration_metadata
+from jasna.media.video_encoder import VideoEncoder, require_output_file_type
+from jasna.media.y4m import (
+    STDOUT_OUTPUT,
+    VideoPipeClosedError,
+    Y4mOutput,
+    require_constant_frame_rate,
+    video_stdout,
+)
+from jasna.media.frame_rate import FrameRateRetarget
 from jasna.media.lut import CubeLut, parse_cube_file
 from jasna.media.splice import (
     H264_SMART_MAX_B_FRAMES,
@@ -29,7 +36,7 @@ from jasna.media.splice import (
     SpliceSpan,
     concatenate_fragments,
     create_copy_fragment,
-    h264_b_frames_over_cap,
+    must_reencode_whole_video,
     mux_final_output,
     normalize_fragment,
     require_one_model,
@@ -42,7 +49,13 @@ from jasna.progressbar import JobProgress, ProgressCallback, Progressbar
 from jasna.restorer.secondary_restorer import AsyncSecondaryRestorer
 from jasna.segments import SegmentRange, SegmentRestoration, job_models, job_restoration, resolve_restorations
 from jasna.session_config import RestorationModelName, SessionConfig
-from jasna.session_factory import build_frame_upscaler, ensure_frame_upscale_engines, frame_upscale_size
+from jasna.session_factory import (
+    build_frame_upscaler,
+    changes_whole_video,
+    ensure_frame_upscale_engines,
+    frame_upscale_size,
+    nothing_to_do,
+)
 from jasna.settings_tag import job_settings, settings_comment
 from jasna.upscale import FrameUpscaleWriter, upscaled_metadata
 from jasna.vr180 import resolve_vr_mode, stereo_detector
@@ -50,13 +63,20 @@ from jasna.vr_projection import build_vr_projector
 
 if TYPE_CHECKING:
     from jasna.ltx.inference import ModelRuntime
-    from jasna.ltx.restore import LtxRender
+    from jasna.ltx.restore import BasicvsrppRouting, LtxRender
     from jasna.ltx.spans import FrameWriter, LtxSpan
     from jasna.session_factory import RestorationSession
 
 log = logging.getLogger(__name__)
 
 GPU_MEMORY_SAMPLE_SECONDS = 1.0
+
+
+class NoFramesWrittenError(RuntimeError):
+    """The job read no frame of the input, so it wrote no output."""
+
+    def __init__(self) -> None:
+        super().__init__("No video frames could be read from the input; it may be damaged or cut short")
 
 
 def _span_seconds(span: SpliceSpan, index: KeyframeIndex) -> float:
@@ -83,7 +103,7 @@ class SmartRenderSteps:
 
 
 def smart_render_steps(
-    plan: SplicePlan, metadata, default: SegmentRestoration, codec: str, vendor: AcceleratorVendor
+    plan: SplicePlan, metadata, default: SegmentRestoration, codec: str, encoder_vendor: AcceleratorVendor
 ) -> SmartRenderSteps:
     segments_of = {
         span: resolve_restorations(segments, default)
@@ -93,11 +113,9 @@ def smart_render_steps(
         require_one_model(segments)
     ltx_spans = frozenset(span for span, segments in segments_of.items() if segments[0].restoration.model == "ltx")
     standard_spans = frozenset(span for span in plan.spans if span.kind != "copy" and span not in ltx_spans)
-    # Re-rendered segments must match the source's B-frames to stitch
-    # against the stream-copied ones; past the encoder's cap, re-encode all.
     full_reencode_ranges = (
         tuple(effect_range for span in plan.render_spans for effect_range in span.effect_ranges)
-        if h264_b_frames_over_cap(codec, plan.index, vendor)
+        if must_reencode_whole_video(codec, plan.index, encoder_vendor)
         else None
     )
     return SmartRenderSteps(
@@ -198,12 +216,18 @@ class Pipeline:
         progress_callback: ProgressCallback | None,
         segments: tuple[SegmentRange, ...] | None,
         splice_plan: SplicePlan | None,
+        source_metadata: VideoMetadata | None = None,
     ) -> None:
+        """``source_metadata``: the input's restoration metadata when the job's plan already
+        probed it (interlace detection is slow); otherwise the run probes it."""
         self.config = config
+        self._source_metadata = source_metadata
         self.resume: ResumeJob | None = None
         self.input_video = input_video
         self.output_video = output_video
+        self._checkpoint_output = checkpoint_output(input_video, output_video)
         self.device = session.device
+        self._encoder_vendor = AcceleratorVendor(config.encoder_vendor)
         self.detection_model = session.detection_model_for(config)
         self.restoration_pipeline = session.restoration_pipeline
         self.ltx_files = session.ltx_files
@@ -216,8 +240,11 @@ class Pipeline:
         self.vr_projector = None
         self.job_detection_model = self.detection_model
         self._cancel_event = threading.Event()
+        self._video_pipe = Y4mOutput(video_stdout(), self._cancel_event) if output_video == STDOUT_OUTPUT else None
         self._ltx_runtime: ModelRuntime | None = None
         self._free_bytes_before_ltx = 0
+        self._output_encoder: VideoEncoder | None = None
+        self._expected_output_frames = 0
         self.completed = False
 
     @property
@@ -269,7 +296,7 @@ class Pipeline:
                 frame_writer,
                 self._cancel_event,
                 seek_ts=seek_ts,
-                use_async_secondary=isinstance(
+                use_async_secondary=self.restoration_pipeline is not None and isinstance(
                     self.restoration_pipeline.secondary_restorer, AsyncSecondaryRestorer
                 ),
                 end_pts=end_pts,
@@ -339,11 +366,7 @@ class Pipeline:
             )
 
     def _resolve_frame_rate(self, metadata) -> FrameRateRetarget:
-        frame_rate = resolve_frame_rate_retarget(
-            metadata.video_fps_exact,
-            enabled=self.config.retarget_high_fps,
-            measured_fps=metadata.average_fps,
-        )
+        frame_rate = self.config.frame_rate(metadata, keeps_source_rate=bool(self.segments))
         if frame_rate.active:
             log.info(
                 "Retargeting frame rate: %s fps -> %s fps (keeping every %dth frame)",
@@ -351,6 +374,8 @@ class Pipeline:
                 frame_rate.output_fps,
                 frame_rate.frame_stride,
             )
+            if self.config.retarget_high_fps == "auto":
+                log.info("LTX restores 60 FPS video at 30 FPS; set 'Reduce 60 FPS to 30 FPS' to Never to keep 60 FPS")
         elif frame_rate.rate_mismatch:
             log.warning(
                 "Frame-rate retargeting skipped: the container reports %s fps but the measured "
@@ -358,7 +383,9 @@ class Pipeline:
                 frame_rate.source_fps,
                 metadata.average_fps,
             )
-        elif self.config.retarget_high_fps:
+        elif self.config.retarget_high_fps == "on" and metadata.field_rate:
+            log.info("Frame-rate retargeting skipped: double frame rate deinterlacing keeps every field")
+        elif self.config.retarget_high_fps == "on":
             log.info(
                 "Frame-rate retargeting requested, but %s fps is not a supported source rate; keeping source rate",
                 frame_rate.source_fps,
@@ -366,7 +393,8 @@ class Pipeline:
         return frame_rate
 
     def _job_settings(
-        self, models: frozenset[RestorationModelName], *, ltx_large_canvas: bool | None
+        self, models: frozenset[RestorationModelName], metadata, *, ltx_large_canvas: bool | None,
+        frame_rate: FrameRateRetarget,
     ) -> dict[str, object]:
         default = job_restoration(self.config.restoration_model_name, self.config.ltx_seed)
         return job_settings(
@@ -376,6 +404,8 @@ class Pipeline:
             vr=self.vr_resolution,
             ltx_weights=self.ltx_files.transformer_name if "ltx" in models else None,
             ltx_large_canvas=ltx_large_canvas,
+            frame_rate=frame_rate,
+            deinterlace=self.config.deinterlace_for(metadata),
         )
 
     def _video_encoder(self, metadata, frame_rate, settings: dict[str, object]) -> VideoEncoder:
@@ -384,10 +414,13 @@ class Pipeline:
                 "Fragmented MP4 has no effect on %s output; it is already playable while it grows",
                 self.output_video.suffix,
             )
-        return VideoEncoder(
-            str(self.output_video),
+        frame_generation = self.config.frame_generation != "none"
+        self._expected_output_frames = frame_rate.output_frame_count(metadata.num_frames) * (2 if frame_generation else 1)
+        self._output_encoder = VideoEncoder(
+            str(self.output_video) if self._video_pipe is None else self._video_pipe,
             device=self.device,
             metadata=self._encoder_metadata(metadata),
+            encoder_vendor=self._encoder_vendor,
             codec=self.config.codec,
             encoder_settings=self.config.encoder_settings,
             lut=self._lut(),
@@ -395,8 +428,21 @@ class Pipeline:
             output_fps=frame_rate.output_fps,
             fmp4=self.config.fmp4,
             settings=settings,
-            frame_generation=self.config.frame_generation != "none",
+            frame_generation=frame_generation,
         )
+        return self._output_encoder
+
+    def _check_frames_written(self) -> None:
+        """A whole-video job that wrote no frame failed; one that wrote fewer frames than the
+        container states read a damaged or cut-short input and keeps what it read."""
+        written, expected = self._output_encoder.frames_encoded, self._expected_output_frames
+        if written == 0:
+            raise NoFramesWrittenError()
+        # A second of slack: some containers only estimate their frame count.
+        if expected - written > float(self._output_encoder.output_fps):
+            log.warning(
+                "%s: Wrote %d of %d frames; the input may be damaged or cut short", self.input_video, written, expected
+            )
 
     def _lut(self) -> CubeLut | None:
         return parse_cube_file(self.config.lut_path) if self.config.lut_path else None
@@ -405,15 +451,16 @@ class Pipeline:
         upscale_size = frame_upscale_size(self.config, int(metadata.video_width), int(metadata.video_height))
         return metadata if upscale_size is None else upscaled_metadata(metadata, upscale_size)
 
-    def _encoder_vram_bytes(self, metadata) -> int:
-        """VRAM the 768 px decision keeps for the output's NVENC encode; AMF's is not measured."""
-        vendor = vendor_for_device(self.device)
-        if vendor is not AcceleratorVendor.NVIDIA:
+    def _encoder_vram_bytes(self, metadata, *, smart_fragment: bool) -> int:
+        """VRAM LTX keeps for the output's NVENC encode (smart-render fragments encode the source
+        frames as they are); AMF's is not measured."""
+        if self._encoder_vendor is not AcceleratorVendor.NVIDIA:
             return 0
-        encoder_metadata = self._encoder_metadata(metadata)
+        encoder_metadata = metadata if smart_fragment else self._encoder_metadata(metadata)
         spec, options = resolve_encoder_options(
-            vendor, self.config.codec, encoder_metadata, self.config.encoder_settings, smart_fragment=False,
-            frame_generation=self.config.frame_generation != "none",
+            self._encoder_vendor, self.config.codec, encoder_metadata, self.config.encoder_settings,
+            smart_fragment=smart_fragment,
+            frame_generation=not smart_fragment and self.config.frame_generation != "none",
         )
         return nvenc_vram_beside_ltx(
             spec, options, width=encoder_metadata.video_width, height=encoder_metadata.video_height
@@ -433,7 +480,12 @@ class Pipeline:
         encoder_ctx = self._video_encoder(
             metadata,
             frame_rate,
-            self._job_settings(job_models(self.config.restoration_model_name, self.segments), ltx_large_canvas=None),
+            self._job_settings(
+                job_models(self.config.restoration_model_name, self.segments),
+                metadata,
+                ltx_large_canvas=None,
+                frame_rate=frame_rate,
+            ),
         )
         finished = False
         try:
@@ -478,9 +530,11 @@ class Pipeline:
         resume_dir = self.resume.directory / "ltx"
         large_canvas = whole_video_large_canvas(
             self.config.ltx_large_canvas, self._free_bytes_before_ltx, resume_dir,
-            encoder_bytes=self._encoder_vram_bytes(metadata),
+            encoder_bytes=self._encoder_vram_bytes(metadata, smart_fragment=False),
         )
-        settings = self._job_settings(frozenset({"ltx"}), ltx_large_canvas=large_canvas)
+        settings = self._job_settings(
+            frozenset({"ltx"}), metadata, ltx_large_canvas=large_canvas, frame_rate=frame_rate
+        )
         encoder = self._video_encoder(metadata, frame_rate, settings)
         try:
             restore_video(
@@ -512,6 +566,7 @@ class Pipeline:
                 super_res=self.ltx_super_res,
                 vr_projector=self.vr_projector,
                 frame_numbers=FrameNumbers.of_video(metadata),
+                routing=self._ltx_routing(),
                 runtime=self._ltx_runtime,
             )
         except Cancelled:
@@ -520,8 +575,8 @@ class Pipeline:
 
     def ltx_segment_render(self, metadata) -> "LtxRender":
         """How LTX restores segments: the 768 px decision and the decode tiles follow the
-        GPU's size, never the VRAM free at that moment, so a segment renders the same in a
-        job and in a seed preview."""
+        GPU's size (the tiles also the fragment encoder's share above DCI 4K), never the VRAM
+        free at that moment, so a segment renders the same in a job and in a seed preview."""
         from jasna.ltx.tracks import track_max_gap
         from jasna.ltx.restore import LtxRender
         from jasna.ltx.spans import FrameNumbers
@@ -538,7 +593,9 @@ class Pipeline:
             batch_size=self.config.batch_size,
             large_canvas=segment_large_canvas(self.config.ltx_large_canvas, total_bytes),
             window_hop=self.config.ltx_window_hop,
-            budget=segment_decode_budget(total_bytes),
+            budget=segment_decode_budget(
+                total_bytes, encoder_bytes=self._encoder_vram_bytes(metadata, smart_fragment=True)
+            ),
             budget_name="segment",
             device=self.device,
             speed_profile=profile_path(),
@@ -547,7 +604,16 @@ class Pipeline:
             super_res=self.ltx_super_res,
             vr_projector=self.vr_projector,
             frame_numbers=FrameNumbers.of_video(metadata),
+            routing=self._ltx_routing(),
         )
+
+    def _ltx_routing(self) -> "BasicvsrppRouting | None":
+        """Small mosaics to BasicVSR++ (``--ltx-auto-split``); the session loaded it for that."""
+        from jasna.ltx.restore import BasicvsrppRouting
+
+        if self.config.ltx_auto_split_percent is None:
+            return None
+        return BasicvsrppRouting(self.config.ltx_auto_split_percent / 100, self.restoration_pipeline.restore_crops)
 
     def ltx_span(
         self,
@@ -582,6 +648,7 @@ class Pipeline:
             device=self.device,
             frame_stride=frame_stride,
             decode_backend=self.config.decode_backend,
+            deinterlace=self.config.deinterlace,
             seek_ts=seek_ts,
             end_pts=end_pts,
         )
@@ -649,20 +716,26 @@ class Pipeline:
     def _run_smart(self, metadata) -> None:
         plan = self.splice_plan
         index = plan.index
-        vendor = vendor_for_device(self.device)
+        vendor = self._encoder_vendor
         steps = smart_render_steps(
             plan, metadata, job_restoration(self.config.restoration_model_name, self.config.ltx_seed),
             self.config.codec, vendor,
         )
         if steps.full_reencode_ranges is not None:
-            log.warning(
-                "%s uses %d consecutive B-frames; %s H.264 smart rendering supports "
-                "at most %d, falling back to a full re-encode",
-                self.input_video,
-                index.max_b_frames,
-                vendor.value,
-                H264_SMART_MAX_B_FRAMES[vendor],
-            )
+            if vendor is AcceleratorVendor.CPU:
+                log.warning(
+                    "%s: the CPU encoder cannot cut ranges out of the video; re-encoding all of it",
+                    self.input_video,
+                )
+            else:
+                log.warning(
+                    "%s uses %d consecutive B-frames; %s H.264 smart rendering supports "
+                    "at most %d, falling back to a full re-encode",
+                    self.input_video,
+                    index.max_b_frames,
+                    vendor.value,
+                    H264_SMART_MAX_B_FRAMES[vendor],
+                )
             self._run_full(metadata, effect_ranges=steps.full_reencode_ranges)
             return
         segments_of, ltx_spans, standard_spans = steps.segments_of, steps.ltx_spans, steps.standard_spans
@@ -681,7 +754,9 @@ class Pipeline:
         comment = settings_comment(
             self._job_settings(
                 frozenset(segments[0].restoration.model for segments in segments_of.values()),
+                metadata,
                 ltx_large_canvas=None if ltx_render is None else ltx_render.large_canvas,
+                frame_rate=frame_rate,
             ),
             encoder=smart_spec.encoder_name,
             options=smart_encoder_options,
@@ -709,6 +784,7 @@ class Pipeline:
                 str(fragments.partial(span_index)),
                 device=self.device,
                 metadata=metadata,
+                encoder_vendor=vendor,
                 codec=self.config.codec,
                 encoder_settings=smart_encoder_settings,
                 lut=lut,
@@ -815,27 +891,40 @@ class Pipeline:
         self._free_bytes_before_ltx = device_free_bytes(self.device)
         self._ltx_runtime = ModelRuntime(self.ltx_files, self.device, self._cancel_event)
         if worker_starts_with_job(
-            models, protected=self._ltx_runtime.protected, resuming=saved_ltx_work(self.config, self.output_video)
+            models, protected=self._ltx_runtime.protected, resuming=saved_ltx_work(self.config, self._checkpoint_output)
         ):
             self._ltx_runtime.start_ahead()
 
     def _run_restorations(self) -> None:
-        metadata = get_video_meta_data(str(self.input_video))
+        metadata = self._source_metadata or restoration_metadata(str(self.input_video), self.config.deinterlace)
+        if self.config.restoration_model_name == "none" and not changes_whole_video(self.config, metadata):
+            raise UnsupportedVideoError(nothing_to_do(self.config, metadata))
         self.prepare(metadata)
-        require_encodable_size(vendor_for_device(self.device), self.config.codec, metadata.video_width, metadata.video_height)
+        output = self._encoder_metadata(metadata)
+        require_encodable_size(self._encoder_vendor, self.config.codec, output.video_width, output.video_height)
+        if self._video_pipe is None:
+            require_output_file_type(self._encoder_vendor, self.config.codec, self.output_video)
+        else:
+            require_constant_frame_rate(metadata)
         self._prepare_upscale(metadata)
         if (
             self.segments or self.config.restoration_model_name == "ltx"
-            or (resume_directory(self.config, self.output_video) / "render").exists()
+            or (resume_directory(self.config, self._checkpoint_output) / "render").exists()
         ):
-            self.resume = ResumeJob(self.config, self.input_video, self.output_video, metadata, self.splice_plan)
+            self.resume = ResumeJob(self.config, self.input_video, self._checkpoint_output, metadata, self.splice_plan)
             self.resume.prepare()
         if self.segments:
             self._run_smart(metadata)
         elif self.config.restoration_model_name == "ltx":
             self._run_ltx(metadata)
+        elif self.config.restoration_model_name == "none":
+            self._run_full(metadata, effect_ranges=())
         else:
             self._run_full(metadata)
+        if self._video_pipe is not None and self._video_pipe.closed:
+            raise VideoPipeClosedError("The program reading the video from stdout closed it before the end")
+        if self._output_encoder is not None and not self._cancel_event.is_set():
+            self._check_frames_written()
         self.completed = not self._cancel_event.is_set()
         if self.completed and self.resume is not None:
             self.resume.finish()

@@ -1,25 +1,23 @@
-"""Whole-video mosaic sampling shared by the segment editor's scan and the CLI's LTX auto split.
+"""Whole-video mosaic sampling for the segment editor's scan and ``--scan-output``.
 
 A scan samples one frame every ``stride`` seconds and keeps, per sample, the best
-detection score and a low-res mask of every detection. The LTX auto split turns those
-into ranges: LTX where a mosaic is at least a given share of the frame height,
-BasicVSR++ for the rest.
+detection score and a low-res mask of every detection.
 """
 
 from __future__ import annotations
 
-import bisect
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from jasna.segments import SegmentRange, SegmentRestoration, normalize_segments
-from jasna.session_config import DecodeBackendName
+from jasna.segments import SegmentRange, normalize_segments
+from jasna.session_config import DecodeBackendName, DeinterlaceName
 
 if TYPE_CHECKING:
+    from jasna.media.probe import VideoMetadata
     from jasna.vr180 import StereoLayout
 
 SCAN_MASK_HW = (90, 160)
@@ -125,55 +123,6 @@ def mosaic_sizes(
     )
 
 
-def ltx_auto_segments(
-    times: tuple[float, ...] | list[float],
-    scores: tuple[float, ...] | list[float],
-    sizes: tuple[float, ...] | list[float],
-    *,
-    threshold: float,
-    ltx_min_size: float,
-    stride: float,
-    duration: float,
-    keyframes: tuple[float, ...],
-    ltx_seed: int,
-) -> tuple[SegmentRange, ...]:
-    """The scan's mosaic ranges, each with its model: LTX across every keyframe interval
-    that holds a mosaic at least ``ltx_min_size`` frame heights big, BasicVSR++ elsewhere.
-    Models change only at ``keyframes`` (seconds, ascending), so each render span keeps one."""
-
-    detected = segments_from_scores(times, scores, threshold=threshold, stride=stride, duration=duration)
-    large = segments_from_scores(
-        times,
-        [score if size >= ltx_min_size else 0.0 for score, size in zip(scores, sizes, strict=True)],
-        threshold=threshold,
-        stride=stride,
-        duration=duration,
-    )
-    ltx_spans = [
-        (_keyframe_at_or_before(keyframes, span.start), _keyframe_at_or_after(keyframes, span.end, duration))
-        for span in large
-    ]
-    ltx = SegmentRestoration("ltx", ltx_seed)
-    basic = [replace(span, restoration=SegmentRestoration("basicvsrpp", None)) for span in detected]
-    ltx_pieces = [
-        SegmentRange(max(span.start, start), min(span.end, end), ltx)
-        for span in detected
-        for start, end in ltx_spans
-        if max(span.start, start) < min(span.end, end)
-    ]
-    return normalize_segments(basic + ltx_pieces, duration=duration)
-
-
-def _keyframe_at_or_before(keyframes: tuple[float, ...], seconds: float) -> float:
-    index = bisect.bisect_right(keyframes, seconds) - 1
-    return keyframes[index] if index >= 0 else 0.0
-
-
-def _keyframe_at_or_after(keyframes: tuple[float, ...], seconds: float, duration: float) -> float:
-    index = bisect.bisect_left(keyframes, seconds)
-    return keyframes[index] if index < len(keyframes) else duration
-
-
 @dataclass(frozen=True)
 class MosaicSamples:
     """One scan: sample times (seconds), best detection score and biggest mosaic size per sample."""
@@ -193,11 +142,12 @@ def scan_mosaic_sizes(
     batch_size: int,
     device,
     decode_backend: DecodeBackendName,
+    deinterlace: DeinterlaceName,
     disable_progress: bool,
     on_progress: Callable[[float], None],
 ) -> MosaicSamples:
-    """Sample the video once a second with ``detector`` (per eye for stereo VR) for the LTX
-    auto split of a job (the editor's scan runs in ``gui.mosaic_scan``); ``on_progress``
+    """Sample the video once a second with ``detector`` (per eye for stereo VR) for
+    ``--scan-output`` (the editor's scan runs in ``gui.mosaic_scan``); ``on_progress``
     gets the fraction done."""
     import torch
     from tqdm import tqdm
@@ -212,7 +162,13 @@ def scan_mosaic_sizes(
     sizes: list[float] = []
     total = max(1, int(metadata.num_frames) // frame_stride)
     reader = VideoReader(
-        str(path), batch_size, device, metadata, frame_stride=frame_stride, decode_backend=decode_backend
+        str(path),
+        batch_size,
+        device,
+        metadata,
+        frame_stride=frame_stride,
+        decode_backend=decode_backend,
+        deinterlace=deinterlace,
     )
     with reader, tqdm(total=total, desc="Mosaic scan", unit="sample", disable=disable_progress) as bar:
         for batch_times, batch_scores, batch_masks in scan_batches(detector, reader):
@@ -229,3 +185,40 @@ def scan_mosaic_sizes(
             bar.update(len(batch_times))
             on_progress(min(1.0, len(times) / total))
     return MosaicSamples(tuple(times), tuple(scores), tuple(sizes), frame_stride / float(metadata.video_fps))
+
+
+def scan_report(
+    samples: MosaicSamples,
+    metadata: VideoMetadata,
+    *,
+    version: str,
+    input_path: str,
+    detection_model: str,
+    threshold: float,
+) -> dict:
+    """The JSON of ``--scan-output``: every sample, and the ranges the segment editor marks
+    for ``threshold``, each with the size of its biggest mosaic."""
+    rows = list(zip(samples.times, samples.scores, samples.sizes, strict=True))
+    ranges = segments_from_scores(
+        samples.times, samples.scores, threshold=threshold, stride=samples.stride, duration=metadata.duration
+    )
+    return {
+        "jasna": version,
+        "input": input_path,
+        "duration": round(metadata.duration, 3),
+        "fps": round(metadata.video_fps, 3),
+        "width": metadata.video_width,
+        "height": metadata.video_height,
+        "detection_model": detection_model,
+        "detection_score_threshold": threshold,
+        "interval": round(samples.stride, 3),
+        "samples": [{"t": round(t, 3), "score": round(score, 3), "size": round(size, 3)} for t, score, size in rows],
+        "ranges": [
+            {
+                "start": round(span.start, 3),
+                "end": round(span.end, 3),
+                "max_size": round(max((size for t, _, size in rows if span.start <= t < span.end), default=0.0), 3),
+            }
+            for span in ranges
+        ],
+    }

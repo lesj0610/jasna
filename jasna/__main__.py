@@ -12,6 +12,21 @@ if __name__ == "__main__":
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")
     os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
 
+def _wants_cli(argv: list[str]) -> bool:
+    if sys.platform == "win32":
+        exe_stem = PureWindowsPath(argv[0]).stem.lower()
+        if exe_stem in ("jasna-cli", "jasna-gui"):
+            return exe_stem == "jasna-cli"
+    return len(argv) > 1
+
+
+_HELPER_LAUNCHES = ("--ltx-worker", "--tpm-activate", "--compile-engines", "--multiprocessing-fork")
+
+if __name__ == "__main__" and not set(sys.argv[1:2]) & set(_HELPER_LAUNCHES):
+    from jasna.gpu_choice import limit_cuda_at_launch
+
+    limit_cuda_at_launch(sys.argv, cli=_wants_cli(sys.argv))
+
 if __name__ == "__main__" and sys.platform in ("linux", "win32") and is_frozen():
     from jasna.protection import initialize_runtime
     try:
@@ -57,7 +72,10 @@ if len(sys.argv) >= 3 and sys.argv[1] == "--compile-engines":
 
 _JASNA_MAIN_PID = os.environ.get("JASNA_MAIN_PID")
 if _JASNA_MAIN_PID and str(os.getpid()) != _JASNA_MAIN_PID:
-    if len(sys.argv) < 2 or sys.argv[1] != "--multiprocessing-fork":
+    import psutil
+
+    # A finished main's marker comes from Jasna started again by an update helper (0.13.0 passes it on).
+    if (len(sys.argv) < 2 or sys.argv[1] != "--multiprocessing-fork") and psutil.pid_exists(int(_JASNA_MAIN_PID)):
         sys.exit(0)
 if multiprocessing.parent_process() is not None:
     sys.exit(0)
@@ -83,14 +101,6 @@ def _preload_native_libs():
         import av  # noqa: F401
     except Exception:
         logger.warning("Native preload of av failed", exc_info=True)
-
-
-def _wants_cli(argv: list[str]) -> bool:
-    if sys.platform == "win32":
-        exe_stem = PureWindowsPath(argv[0]).stem.lower()
-        if exe_stem in ("jasna-cli", "jasna-gui"):
-            return exe_stem == "jasna-cli"
-    return len(argv) > 1
 
 
 if __name__ == "__main__":

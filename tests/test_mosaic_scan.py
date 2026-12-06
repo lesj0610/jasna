@@ -8,8 +8,14 @@ from factories import video_metadata
 import numpy as np
 
 from jasna.gui.mosaic_scan import MosaicScanResult, _ScanTensorCollector
-from jasna.media.splice import KeyframeIndex, build_splice_plan
-from jasna.mosaic_scan import ltx_auto_segments, mosaic_boxes, mosaic_sizes, scan_sample_stride, segments_from_scores
+from jasna.mosaic_scan import (
+    MosaicSamples,
+    mosaic_boxes,
+    mosaic_sizes,
+    scan_report,
+    scan_sample_stride,
+    segments_from_scores,
+)
 from jasna.gui.segment_editor_state import SegmentEditorState
 from jasna.segments import SegmentRange, SegmentRestoration
 
@@ -68,7 +74,6 @@ def test_mask_lookup_only_returns_exact_sample():
         times=(0.0, 1.0, 2.0),
         scores=(0.1, 0.9, 0.2),
         masks=["m0", "m1", "m2"],
-        sizes=(0.0,) * 3,
         stride=1.0,
         completed_until=2.0,
     )
@@ -167,49 +172,6 @@ def test_top_bottom_vr_mosaic_size_counts_in_eye_heights():
 LTX = SegmentRestoration("ltx", 7)
 
 
-def _auto(sizes, *, keyframes=(0.0, 2.0, 4.0, 6.0, 8.0), min_size=0.12):
-    times = tuple(float(t) for t in range(len(sizes)))
-    scores = tuple(0.9 if size else 0.0 for size in sizes)
-    return ltx_auto_segments(
-        times,
-        scores,
-        sizes,
-        threshold=0.5,
-        ltx_min_size=min_size,
-        stride=1.0,
-        duration=10.0,
-        keyframes=keyframes,
-        ltx_seed=7,
-    )
-
-
-def test_auto_split_gives_big_mosaics_ltx_across_their_keyframe_interval():
-    segments = _auto((0.0, 0.05, 0.05, 0.3, 0.05, 0.05, 0.05, 0.0, 0.0, 0.0))
-    assert segments == (
-        SegmentRange(0.5, 2.0, STANDARD),
-        SegmentRange(2.0, 6.0, LTX),
-        SegmentRange(6.0, 7.5, STANDARD),
-    )
-
-
-def test_auto_split_without_big_mosaics_keeps_one_standard_range():
-    assert _auto((0.0, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)) == (SegmentRange(0.5, 3.5, STANDARD),)
-
-
-def test_auto_split_ltx_stays_inside_detected_ranges():
-    segments = _auto((0.0, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), keyframes=(0.0, 8.0))
-    assert segments == (SegmentRange(2.5, 4.5, LTX),)
-
-
-def test_auto_split_ranges_smart_render_with_one_model_per_span():
-    keyframes = (0, 60, 120, 180, 240)
-    segments = _auto((0.0, 0.05, 0.3, 0.05, 0.05, 0.05, 0.3, 0.05, 0.0, 0.0))
-    plan = build_splice_plan(segments, KeyframeIndex(keyframes, Fraction(1, 30), 0, 300), duration=10.0)
-    models = [{segment.restoration.model for segment in owners} for owners in plan.render_span_segments()]
-    assert all(len(span_models) == 1 for span_models in models)
-    assert {"ltx", "basicvsrpp"} == set().union(*models)
-
-
 def test_add_many_keeps_a_scanned_range_model():
     state = SegmentEditorState(duration=10.0, fps=30.0, segments=(), default_restoration=STANDARD)
     state.add_many((SegmentRange(1.0, 2.0, LTX), SegmentRange(3.0, 4.0)))
@@ -271,4 +233,36 @@ def test_scan_batches_time_each_frame_and_drop_the_padding():
     assert scanned == [
         ([1.0, 2.0, 3.0], [0.0, 1.0, 2.0], (3, *SCAN_MASK_HW)),
         ([4.0, 5.0], [3.0, 4.0], (2, *SCAN_MASK_HW)),
+    ]
+
+
+def test_scan_report_keeps_every_sample_and_merges_hits_into_ranges():
+    samples = MosaicSamples(
+        times=(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
+        scores=(0.1, 0.9, 0.8, 0.2, 0.1, 0.95, 0.1),
+        sizes=(0.0, 0.12345, 0.3, 0.0, 0.0, 0.2, 0.0),
+        stride=1.0,
+    )
+    metadata = video_metadata(fps=30, num_frames=300, video_width=1920, video_height=1080)
+
+    report = scan_report(
+        samples, metadata, version="1.2.3", input_path="in.mp4", detection_model="rfdetr-v6", threshold=0.5
+    )
+
+    assert {key: value for key, value in report.items() if key not in ("samples", "ranges")} == {
+        "jasna": "1.2.3",
+        "input": "in.mp4",
+        "duration": 10.0,
+        "fps": 30.0,
+        "width": 1920,
+        "height": 1080,
+        "detection_model": "rfdetr-v6",
+        "detection_score_threshold": 0.5,
+        "interval": 1.0,
+    }
+    assert report["samples"][1] == {"t": 1.0, "score": 0.9, "size": 0.123}
+    assert len(report["samples"]) == 7
+    assert report["ranges"] == [
+        {"start": 0.5, "end": 3.5, "max_size": 0.3},
+        {"start": 4.5, "end": 6.5, "max_size": 0.2},
     ]

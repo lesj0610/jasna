@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import ipaddress
 import json
 import logging
 import math
@@ -65,7 +66,7 @@ _PAGE_HTML = """\
 var hls=null,loaded=false,pi=document.getElementById('pi');
 pi.addEventListener('keydown',function(e){if(e.key==='Enter'&&pi.value.trim())loadVideo(pi.value.trim())});
 async function browse(){
-  try{var r=await fetch('/api/browse',{method:'POST'});var d=await r.json();
+  try{var r=await fetch('/api/browse',{method:'POST',headers:{'Content-Type':'application/json'}});var d=await r.json();
   if(d.path){pi.value=d.path;loadVideo(d.path)}}
   catch(e){document.getElementById('status').textContent='Browse failed: '+e.message}}
 async function loadVideo(p){
@@ -97,6 +98,28 @@ async function changeVideo(){
   loaded=false}
 </script></body></html>
 """.replace("__FIRST_BYTE_MS__", str(int((SEGMENT_WAIT_SECONDS + 5) * 1000)))
+
+
+def reachable_from_other_devices(host: str) -> bool:
+    return not ipaddress.ip_address(host).is_loopback
+
+
+def names_this_server(host_header: str | None, server_names: frozenset[str]) -> bool:
+    """Whether a request's ``Host`` names this server: one of ``server_names``, or an IP address
+    (LAN players). A web page that points its own domain at this PC (DNS rebinding) sends that
+    domain, so it cannot use the player's commands. Clients without a ``Host`` are let in."""
+    if host_header is None:
+        return True
+    name = urlparse(f"//{host_header}").hostname
+    if name is None:
+        return False
+    if name in server_names:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -165,29 +188,31 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
         self._state = server_state
         super().__init__(*args, **kwargs)
 
-    def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        super().end_headers()
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.end_headers()
+    def _refuse_foreign_host(self) -> bool:
+        if names_this_server(self.headers.get("Host"), self._state.server_names):
+            return False
+        self.send_error(403)
+        return True
 
     def do_GET(self):
+        if self._refuse_foreign_host():
+            return
         try:
             self._handle_get()
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
             pass
 
     def do_POST(self):
+        if self._refuse_foreign_host():
+            return
         try:
             self._handle_post()
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
             pass
 
     def do_DELETE(self):
+        if self._refuse_foreign_host():
+            return
         if self.path.split("?")[0] != "/open":
             self.send_error(404)
             return
@@ -290,6 +315,11 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
     def _handle_post(self):
         path = self.path.split("?")[0]
 
+        # Other websites in the browser can only send a JSON request after a CORS check this server never passes.
+        if path in ("/api/browse", "/open") and self.headers.get_content_type() != "application/json":
+            self._send_json({"error": "Content-Type must be application/json"}, status=415)
+            return
+
         if path == "/api/browse":
             selected = self._open_file_dialog()
             self._send_json({"path": selected})
@@ -388,11 +418,14 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
 class HlsStreamingServer:
     def __init__(
         self,
+        host: str,
         segment_duration: float = 4.0,
         port: int = 8765,
     ):
         self.segment_duration = float(segment_duration)
+        self.host = host
         self.port = int(port)
+        self.server_names = frozenset({"localhost", host.lower()})
 
         self.metadata: VideoMetadata | None = None
         self.segments_dir: Path | None = None
@@ -537,8 +570,14 @@ class HlsStreamingServer:
         return self._first_segment_ready.wait(timeout=timeout)
 
     @property
+    def page_url(self) -> str:
+        # localhost reaches a server bound to every address or to 127.0.0.1; any other one answers only on itself.
+        browser_host = "localhost" if self.host in ("0.0.0.0", "127.0.0.1") else self.host
+        return f"http://{browser_host}:{self.port}/"
+
+    @property
     def url(self) -> str:
-        return f"http://localhost:{self.port}/stream.m3u8"
+        return f"{self.page_url}stream.m3u8"
 
     def segment_start_time(self, segment_index: int) -> float:
         return self.timeline.start_time(segment_index)
@@ -662,8 +701,8 @@ class HlsStreamingServer:
             daemon_threads = True
 
         handler = partial(_StreamRequestHandler, server_state=self)
-        self._httpd = _ThreadingHTTPServer(("0.0.0.0", self.port), handler)
-        self.port = self._httpd.server_address[1]
+        self._httpd = _ThreadingHTTPServer((self.host, self.port), handler)
+        self.host, self.port = self._httpd.server_address[:2]
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
             name="HlsHttpServer",
@@ -671,7 +710,7 @@ class HlsStreamingServer:
         )
         self._thread.start()
         log.info("HLS streaming at %s", self.url)
-        log.info("Open in browser: http://localhost:%d/", self.port)
+        log.info("Open in browser: %s", self.page_url)
         return self.url
 
     def stop(self) -> None:

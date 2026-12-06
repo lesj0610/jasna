@@ -3,7 +3,7 @@
 import customtkinter as ctk
 from tkinter import filedialog
 
-from jasna.accelerator import vendor_for_device
+from jasna.accelerator import AcceleratorVendor, vendor_for_device
 from jasna.gui.components import Tooltip
 from jasna.gui.icons import CompactSwitch
 from jasna.gui.locales import t
@@ -20,11 +20,22 @@ from jasna.gui.settings_sections.widgets import (
     set_widgets_enabled,
 )
 from jasna.gui.theme import Colors, Fonts, Sizing
-from jasna.media.encoder_settings import encoder_cq_spec, resolve_cq
+from jasna.media.encoder_settings import FIXED_QUALITY_CODECS, encoder_cq_spec, resolve_cq
 from jasna.session_config import DEFAULT_CODEC
 
-CODEC_CANONICAL_TO_LABEL = {"hevc": "HEVC (H.265)", "h264": "H.264 (AVC)", "av1": "AV1"}
+CODEC_CANONICAL_TO_LABEL = {
+    "hevc": "HEVC (H.265)",
+    "h264": "H.264 (AVC)",
+    "av1": "AV1",
+    "ffv1": "FFV1 (lossless)",
+    "prores": "ProRes 422 HQ",
+}
 _PATH_ENTRIES = ("lut_path", "encoder_custom_args", "working_directory")
+
+
+def _cq_vendor(video_encoder: str) -> AcceleratorVendor:
+    """Whose CQ scale the quality slider shows; a GPU job that falls back to the CPU keeps it."""
+    return AcceleratorVendor.CPU if video_encoder == "cpu" else vendor_for_device()
 
 
 class EncodingSection:
@@ -67,11 +78,8 @@ class EncodingSection:
         self._widgets["codec"] = option_menu(row1, CODEC_CANONICAL_TO_LABEL, self._on_codec_changed, width=120)
         self._widgets["codec"].pack(side="right")
         self._active_codec = DEFAULT_CODEC
-        self._cq_vendor = vendor_for_device()
-        self._cq_values = {
-            codec: encoder_cq_spec(codec, self._cq_vendor).default
-            for codec in CODEC_CANONICAL_TO_LABEL
-        }
+        self._cq_vendor = _cq_vendor("gpu")
+        self._cq_values = self._default_cq_values()
 
         # Quality/CQ
         row2 = ctk.CTkFrame(inner, fg_color="transparent")
@@ -93,6 +101,16 @@ class EncodingSection:
         )
         self._widgets["encoder_cq"].pack(side="right", padx=(0, 8))
 
+        video_encoder_row = ctk.CTkFrame(inner, fg_color="transparent")
+        add_setting_label(video_encoder_row, "video_encoder")
+        self._widgets["video_encoder"] = option_menu(
+            video_encoder_row,
+            {value: t(f"video_encoder_{value}") for value in ("gpu", "cpu")},
+            self._on_video_encoder_changed,
+            width=120,
+        )
+        self._widgets["video_encoder"].pack(side="right")
+
         # Sharpening
         sharpen_row = ctk.CTkFrame(inner, fg_color="transparent")
 
@@ -108,13 +126,13 @@ class EncodingSection:
         )
         self._widgets["sharpen_strength"].pack(side="right", padx=(0, 8))
 
-        # Optional exact 60/59.94 -> 30/29.97 frame-rate retargeting.
         retarget_row = ctk.CTkFrame(inner, fg_color="transparent")
         add_setting_label(retarget_row, "retarget_high_fps")
-        self._widgets["retarget_high_fps"] = CompactSwitch(
+        self._widgets["retarget_high_fps"] = option_menu(
             retarget_row,
-            self._on_modified,
-            Colors.BG_PANEL,
+            {mode: t(f"retarget_high_fps_{mode}") for mode in ("auto", "on", "off")},
+            lambda _value: self._on_modified(),
+            width=140,
         )
         self._widgets["retarget_high_fps"].pack(side="right")
 
@@ -176,6 +194,7 @@ class EncodingSection:
         input_gap = dict(fill="x", pady=(4, 0))
         # File conflict, codec and quality above are always shown.
         self._rows = [
+            Row(video_encoder_row, row_gap, "advanced"),
             Row(progress_conflict_row, row_gap, "advanced"),
             Row(sharpen_row, row_gap, "advanced"),
             Row(retarget_row, row_gap, "advanced"),
@@ -197,12 +216,13 @@ class EncodingSection:
         self._enabled = enabled
         set_widgets_enabled(
             (self._widgets[key] for key in (
-                "file_conflict", "saved_progress_conflict", "codec", "encoder_cq", "sharpen_strength",
+                "file_conflict", "saved_progress_conflict", "codec", "video_encoder", "encoder_cq", "sharpen_strength",
                 "retarget_high_fps", "fmp4", *_PATH_ENTRIES,
             )),
             enabled,
         )
         self._lock_frame_generation()
+        self._lock_cq()
 
     def set_frame_generation_support(self, supported: bool) -> None:
         """Frame generation needs an RTX 40-series or newer GPU; its tooltip says so."""
@@ -210,6 +230,11 @@ class EncodingSection:
         if not supported:
             self._widgets["frame_generation"].set_value("none")
         self._lock_frame_generation()
+
+    def _lock_cq(self) -> None:
+        """A codec for editing (FFV1, ProRes) has a fixed quality."""
+        unlocked = self._enabled and self._active_codec not in FIXED_QUALITY_CODECS
+        self._widgets["encoder_cq"].configure(state="normal" if unlocked else "disabled")
 
     def _lock_frame_generation(self) -> None:
         unlocked = self._enabled and self._frame_generation_supported
@@ -232,20 +257,41 @@ class EncodingSection:
         self._on_modified()
 
     def _on_codec_changed(self, new_codec: str):
-        self._cq_values[self._active_codec] = int(
-            self._widgets["encoder_cq"].get()
-        )
+        if self._active_codec not in FIXED_QUALITY_CODECS:
+            self._cq_values[self._active_codec] = int(self._widgets["encoder_cq"].get())
         self._active_codec = new_codec
-        spec = encoder_cq_spec(new_codec, self._cq_vendor)
+        self._show_cq(self._cq_values.get(new_codec))
+        self._on_modified()
+
+    def _on_video_encoder_changed(self, value: str):
+        """The CPU encoders' CRF scale differs from the GPU's CQ, so the slider starts over at
+        the new encoder's defaults."""
+        self._cq_vendor = _cq_vendor(value)
+        self._cq_values = self._default_cq_values()
+        self._show_cq(self._cq_values.get(self._active_codec))
+        self._on_modified()
+
+    def _default_cq_values(self) -> dict[str, int]:
+        return {
+            codec: encoder_cq_spec(codec, self._cq_vendor).default
+            for codec in CODEC_CANONICAL_TO_LABEL
+            if codec not in FIXED_QUALITY_CODECS
+        }
+
+    def _show_cq(self, cq: int | None) -> None:
+        """``cq`` None: the active codec has a fixed quality."""
+        self._lock_cq()
+        if cq is None:
+            self._widgets["encoder_cq_val"].configure(text="—")
+            return
+        spec = encoder_cq_spec(self._active_codec, self._cq_vendor)
         self._widgets["encoder_cq"].configure(
             from_=spec.minimum,
             to=spec.maximum,
             number_of_steps=spec.maximum - spec.minimum,
         )
-        cq = self._cq_values[new_codec]
         self._widgets["encoder_cq"].set(cq)
         self._widgets["encoder_cq_val"].configure(text=str(cq))
-        self._on_modified()
 
     def _on_sharpen_slider(self, value: float) -> None:
         self._widgets["sharpen_strength_val"].configure(text=f"{value:.2f}")
@@ -271,32 +317,24 @@ class EncodingSection:
         self._widgets["saved_progress_conflict"].set_value(preset.saved_progress_conflict)
         self._widgets["codec"].set_value(preset.codec)
         self._active_codec = self._widgets["codec"].get_value()
-        self._cq_values = {
-            codec: encoder_cq_spec(codec, self._cq_vendor).default
-            for codec in CODEC_CANONICAL_TO_LABEL
-        }
-        spec = encoder_cq_spec(self._active_codec, self._cq_vendor)
-        cq = resolve_cq(preset.encoder_cq, codec=self._active_codec, vendor=self._cq_vendor)
-        if not isinstance(cq, int) or isinstance(cq, bool):
-            raise ValueError(f"GUI CQ must be an integer (got {cq!r})")
-        self._cq_values[self._active_codec] = cq
-        self._widgets["encoder_cq"].configure(
-            from_=spec.minimum,
-            to=spec.maximum,
-            number_of_steps=spec.maximum - spec.minimum,
-        )
-        self._widgets["encoder_cq"].set(cq)
-        self._widgets["encoder_cq_val"].configure(text=str(cq))
+        self._widgets["video_encoder"].set_value(preset.video_encoder)
+        self._cq_vendor = _cq_vendor(self._widgets["video_encoder"].get_value())
+        self._cq_values = self._default_cq_values()
+        cq = None
+        if self._active_codec not in FIXED_QUALITY_CODECS:
+            cq = resolve_cq(preset.encoder_cq, codec=self._active_codec, vendor=self._cq_vendor)
+            if not isinstance(cq, int) or isinstance(cq, bool):
+                raise ValueError(f"GUI CQ must be an integer (got {cq!r})")
+            self._cq_values[self._active_codec] = cq
+        self._show_cq(cq)
         for key in _PATH_ENTRIES:
             set_entry_text(self._widgets[key], getattr(preset, key) or "")
         self._widgets["sharpen_strength"].set(preset.sharpen_strength)
         self._widgets["sharpen_strength_val"].configure(
             text=f"{preset.sharpen_strength:.2f}"
         )
-        self._widgets["retarget_high_fps"].set(preset.retarget_high_fps)
-        self._widgets["frame_generation"].set_value(
-            preset.frame_generation if self._frame_generation_supported else "none"
-        )
+        self._widgets["retarget_high_fps"].set_value(preset.retarget_high_fps)
+        self._widgets["frame_generation"].set_value(preset.frame_generation)
         self._widgets["fmp4"].set(preset.fmp4)
 
     def collect(self) -> dict:
@@ -304,9 +342,10 @@ class EncodingSection:
             "file_conflict": self._widgets["file_conflict"].get_value(),
             "saved_progress_conflict": self._widgets["saved_progress_conflict"].get_value(),
             "codec": self._widgets["codec"].get_value(),
-            "encoder_cq": int(self._widgets["encoder_cq"].get()),
+            "video_encoder": self._widgets["video_encoder"].get_value(),
+            "encoder_cq": None if self._active_codec in FIXED_QUALITY_CODECS else int(self._widgets["encoder_cq"].get()),
             "sharpen_strength": round(float(self._widgets["sharpen_strength"].get()), 2),
-            "retarget_high_fps": self._widgets["retarget_high_fps"].get() == 1,
+            "retarget_high_fps": self._widgets["retarget_high_fps"].get_value(),
             "frame_generation": self._widgets["frame_generation"].get_value(),
             "fmp4": self._widgets["fmp4"].get() == 1,
             "lut_path": self._widgets["lut_path"].get().strip(),

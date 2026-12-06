@@ -35,8 +35,8 @@ if TYPE_CHECKING:
     from jasna.media.splice import KeyframeIndex, SplicePlan
     from jasna.mosaic.rfdetr import RfDetrMosaicDetectionModel
     from jasna.mosaic.yolo import YoloMosaicDetectionModel
+    from jasna.mosaic_scan import MosaicSamples
     from jasna.pipeline import Pipeline
-    from jasna.progressbar import ProgressCallback
     from jasna.restorer.restoration_pipeline import RestorationPipeline
     from jasna.restorer.sd15_inpaint_restorer import Sd15InpaintRestorer
     from jasna.segments import SegmentRange
@@ -58,9 +58,11 @@ class RestorationSession:
     _detection_key: tuple | None = None
     _detection_model: "DetectionModel | None" = None
 
-    def detection_model_for(self, config: SessionConfig) -> "DetectionModel":
+    def detection_model_for(self, config: SessionConfig) -> "DetectionModel | None":
         """The detector for ``config``, its engine compiled when missing, reused across videos
-        until its settings change."""
+        until its settings change; None for restoration model "none", which finds no mosaics."""
+        if config.restoration_model_name == "none":
+            return None
         key = (
             config.detection_model_name,
             config.detection_model_path,
@@ -211,6 +213,32 @@ def frame_upscale_size(config: SessionConfig, width: int, height: int) -> "Size 
     return upscaled_size(width, height, config.upscale_height)
 
 
+NOTHING_TO_DO = (
+    "Nothing to do: turn on Frame Generation, Upscale, LUT, Sharpen, Deinterlace (for interlaced video) "
+    "or Reduce 60 FPS to 30 FPS"
+)
+
+
+def nothing_to_do(config: SessionConfig, metadata: "VideoMetadata") -> str:
+    """Why a job without a restoration model that does not change the video of ``metadata`` stops."""
+    if config.upscale_model != "none":
+        return f"Nothing to do: the video is already {int(metadata.video_height)} px tall, so there is nothing to upscale"
+    return NOTHING_TO_DO
+
+
+def changes_whole_video(config: SessionConfig, metadata: "VideoMetadata") -> bool:
+    """Whether the job changes the video of ``metadata`` beyond restoring mosaics: frame
+    generation, an upscale, a LUT, sharpening, deinterlacing or a frame-rate retarget."""
+    return (
+        config.frame_generation != "none"
+        or frame_upscale_size(config, int(metadata.video_width), int(metadata.video_height)) is not None
+        or config.lut_path is not None
+        or config.sharpen_strength > 0
+        or config.deinterlace_for(metadata) != "off"
+        or config.frame_rate(metadata, keeps_source_rate=False).active
+    )
+
+
 def ensure_frame_upscale_engines(
     config: SessionConfig,
     source_size: "Size",
@@ -331,13 +359,13 @@ def build_restoration_session(
     elif config.upscale_model not in upscale_models_for(vendor, sys.platform):
         raise ValueError(UPSCALE_RTX_NEEDS_NVIDIA)
     if config.restoration_model_name == "ltx" and ltx_unsupported_options(
-        auto_split=config.ltx_auto_split_percent is not None,
+        routing=config.ltx_auto_split_percent is not None,
         secondary_restoration=config.secondary_restoration,
         denoise_strength=config.denoise_strength,
     ):
         raise ValueError(
-            "LTX restoration supports Unet 4x, TVAI or denoise only with LTX auto split, "
-            "where they apply to the BasicVSR++ parts"
+            "LTX restoration supports only RTX Super Res as secondary restoration, "
+            "and denoise only with LTX only for big mosaics, where it applies to the small ones"
         )
     session = RestorationSession(device=device, restoration_pipeline=None, log_callback=log_callback)
     provide_restoration_models(
@@ -353,8 +381,10 @@ def provide_restoration_models(
     *,
     log_callback: Callable[[str], None] | None,
 ) -> None:
-    """Load each of ``models`` the session does not hold yet."""
-    if "basicvsrpp" in models and session.restoration_pipeline is None:
+    """Load each of ``models`` the session does not hold yet; LTX with ``ltx_auto_split_percent``
+    also needs BasicVSR++ for the small mosaics."""
+    routed = "ltx" in models and config.ltx_auto_split_percent is not None
+    if ("basicvsrpp" in models or routed) and session.restoration_pipeline is None:
         session.restoration_pipeline = _build_basicvsrpp_pipeline(config, session.device, log_callback=log_callback)
     if "ltx" in models and session.ltx_files is None:
         session.ltx_files = _ltx_model_files(config, session.device)
@@ -427,12 +457,17 @@ def _ltx_model_files(config: SessionConfig, device: "torch.device") -> "LtxModel
 
         logger.warning(LTX_TRIAL_NOTICE)
         return LtxModelFiles.placeholder(
-            config.ltx_model, fast=config.ltx_fast, encoder=config.ltx_vae_encoder, decoder=config.ltx_vae_decoder
+            config.ltx_model,
+            fast=config.ltx_fast,
+            previous=config.ltx_previous_models,
+            encoder=config.ltx_vae_encoder,
+            decoder=config.ltx_vae_decoder,
         )
     return LtxModelFiles.from_dir(
         config.model_path("ltx"),
         config.ltx_model,
         fast=config.ltx_fast,
+        previous=config.ltx_previous_models,
         encoder=config.ltx_vae_encoder,
         decoder=config.ltx_vae_decoder,
     )
@@ -444,10 +479,9 @@ def segment_job_config(config: SessionConfig, source_codec: str, input_video: Pa
     av1_nvenc fails on h264_nvenc), so another codec gets only its own default CQ."""
     if source_codec == config.codec:
         return config
-    from jasna.accelerator import vendor_for_device
     from jasna.media.encoder_settings import encoder_cq_spec
 
-    cq = encoder_cq_spec(source_codec, vendor_for_device(config.device)).default
+    cq = encoder_cq_spec(source_codec, config.encoder_vendor).default
     logger.warning(
         "%s: the output keeps the source codec %s so the parts without changes can be copied; "
         "the CQ and custom encoder settings are for %s and are not used (%s CQ %d)",
@@ -472,7 +506,9 @@ class SpliceSource:
 def splice_source(config: SessionConfig, source: Path, output: Path) -> SpliceSource:
     """Raises ``SmartRenderCompatibilityError`` when ``source`` cannot be restored in parts
     into ``output``."""
-    from jasna.media.probe import get_video_meta_data
+    from jasna.accelerator import AcceleratorVendor
+    from jasna.media.frame_rate import retarget_requested
+    from jasna.media.probe import restoration_metadata
     from jasna.media.splice import (
         SmartRenderCompatibilityError,
         canonical_codec,
@@ -486,36 +522,56 @@ def splice_source(config: SessionConfig, source: Path, output: Path) -> SpliceSo
     if config.upscale_model != "none":
         # Copied parts keep the source size, so they cannot sit next to upscaled ones.
         raise SmartRenderCompatibilityError("Smart rendering cannot be combined with upscaling")
-    metadata = get_video_meta_data(str(source))
+    metadata = restoration_metadata(str(source), config.deinterlace)
+    if metadata.field_rate:
+        # Copied parts keep the source frame rate, so they cannot sit next to doubled ones.
+        raise SmartRenderCompatibilityError("Smart rendering cannot be combined with double frame rate deinterlacing")
     codec = canonical_codec(metadata.codec_name)
-    validate_smart_render(metadata, output_path=output, codec=codec, retarget_high_fps=config.retarget_high_fps)
+    validate_smart_render(
+        metadata,
+        output_path=output,
+        codec=codec,
+        retarget_high_fps=retarget_requested(
+            config.retarget_high_fps, config.restoration_model_name, keeps_source_rate=True, field_rate=False
+        ),
+        encoder_vendor=AcceleratorVendor(config.encoder_vendor),
+    )
     return SpliceSource(metadata, codec, probe_keyframes(source, metadata))
 
 
 @dataclass(frozen=True)
 class SegmentJob:
-    """A job that restores ranges and copies the rest: its config in the source codec and
-    the plan of its ranges."""
+    """A job that restores ranges and copies the rest: its config in the source codec, the
+    plan of its ranges and the source's restoration metadata, probed once for both."""
 
     config: SessionConfig
     splice_plan: "SplicePlan"
+    metadata: "VideoMetadata"
 
     @property
     def reencodes_whole_video(self) -> bool:
-        """Past the encoder's B-frame cap the ranges cannot be cut out, so the pipeline
-        re-encodes the whole video with BasicVSR++ and keeps no finished parts."""
-        from jasna.accelerator import vendor_for_device
-        from jasna.media.splice import h264_b_frames_over_cap
+        """With the CPU encoder, or past the GPU encoder's B-frame cap, the ranges cannot be cut
+        out, so the pipeline re-encodes the whole video with BasicVSR++ and keeps no finished parts."""
+        from jasna.accelerator import AcceleratorVendor
+        from jasna.media.splice import must_reencode_whole_video
 
-        return h264_b_frames_over_cap(self.config.codec, self.splice_plan.index, vendor_for_device(self.config.device))
+        return must_reencode_whole_video(
+            self.config.codec, self.splice_plan.index, AcceleratorVendor(self.config.encoder_vendor)
+        )
 
 
 def _require_ltx_cuts(config: SessionConfig, spliced: SpliceSource) -> None:
-    """LTX restores ranges only as cut-out parts, which the encoder cannot match past its B-frame cap."""
-    from jasna.accelerator import vendor_for_device
+    """LTX restores ranges only as cut-out parts, which the CPU encoder cannot make and the GPU
+    encoder cannot match past its B-frame cap."""
+    from jasna.accelerator import AcceleratorVendor
     from jasna.media.splice import SmartRenderCompatibilityError, h264_b_frames_over_cap
 
-    if h264_b_frames_over_cap(spliced.codec, spliced.index, vendor_for_device(config.device)):
+    if config.encoder_vendor == AcceleratorVendor.CPU:
+        raise SmartRenderCompatibilityError(
+            "The CPU video encoder cannot cut LTX ranges out of a video; use the GPU encoder, "
+            "restore the ranges with BasicVSR++, or clear them to restore the whole video with LTX"
+        )
+    if h264_b_frames_over_cap(spliced.codec, spliced.index, AcceleratorVendor(config.encoder_vendor)):
         raise SmartRenderCompatibilityError(
             f"This H.264 video uses {spliced.index.max_b_frames} consecutive B-frames, more than the GPU encoder "
             "can match, so LTX ranges cannot be cut out of it; restore the ranges with BasicVSR++, "
@@ -532,8 +588,11 @@ def plan_segment_job(
     if "ltx" in job_models(config.restoration_model_name, segments):
         _require_ltx_cuts(config, spliced)
     plan = build_splice_plan(segments, spliced.index, duration=spliced.metadata.duration)
-    if config.lut_path is not None or config.sharpen_strength > 0:
-        logger.info("%s: a color LUT or sharpening is set, so the parts without ranges are encoded again", source.name)
+    if config.lut_path is not None or config.sharpen_strength > 0 or config.deinterlace_for(spliced.metadata) != "off":
+        logger.info(
+            "%s: a color LUT, sharpening or deinterlacing applies, so the parts without ranges are encoded again",
+            source.name,
+        )
         plan = plan.reencoding_copies()
     job_config = segment_job_config(config, spliced.codec, source)
     if job_config.fmp4:
@@ -541,118 +600,33 @@ def plan_segment_job(
             "Fragmented MP4 is not available with segment processing; the output is assembled after processing finishes"
         )
         job_config = replace(job_config, fmp4=False)
-    return SegmentJob(job_config, plan)
+    return SegmentJob(job_config, plan, spliced.metadata)
 
 
-def ltx_auto_split(
+def scan_video(
     config: SessionConfig,
     session: RestorationSession,
     input_video: Path,
-    output_video: Path,
+    metadata: "VideoMetadata",
     *,
-    progress_callback: "ProgressCallback | None",
-) -> SegmentJob | None:
-    """For an LTX job with ``ltx_auto_split_percent`` and no ranges of its own: scan the
-    video, give big mosaics LTX and the rest BasicVSR++, copy the parts without mosaics.
-    None when the job does not split, including a video segment processing cannot handle
-    or with no mosaics found; those are logged and restored whole with LTX."""
-    from jasna.mosaic_scan import ltx_auto_segments, scan_mosaic_sizes
-    from jasna.progressbar import StageProgress
+    on_progress: Callable[[float], None],
+) -> "MosaicSamples":
+    """The mosaic scan of ``--scan-output``: one sample a second, per eye for stereo VR."""
+    from jasna.mosaic_scan import scan_mosaic_sizes
     from jasna.vr180 import resolve_vr_mode
 
-    def on_progress(fraction: float) -> None:
-        if progress_callback is not None:
-            progress_callback(0.0, 0.0, 0.0, 0, 0, StageProgress("split", 1, 1, fraction, 0.0))
-
-    def scan(spliced: SpliceSource) -> "tuple[SegmentRange, ...]":
-        stereo = resolve_vr_mode(config.vr_mode, spliced.metadata, input_video).layout(spliced.metadata)
-        samples = scan_mosaic_sizes(
-            session.detection_model_for(config),
-            input_video,
-            spliced.metadata,
-            stereo=stereo,
-            batch_size=config.batch_size,
-            device=session.device,
-            decode_backend=config.decode_backend,
-            disable_progress=config.disable_progress,
-            on_progress=on_progress,
-        )
-        return ltx_auto_segments(
-            samples.times,
-            samples.scores,
-            samples.sizes,
-            threshold=config.detection_score_threshold,
-            ltx_min_size=config.ltx_auto_split_percent / 100,
-            stride=samples.stride,
-            duration=spliced.metadata.duration,
-            keyframes=spliced.index.keyframe_seconds(),
-            ltx_seed=config.ltx_seed,
-        )
-
-    return _auto_split_job(config, input_video, output_video, scan)
-
-
-def plan_job(
-    config: SessionConfig,
-    session: RestorationSession,
-    input_video: Path,
-    output_video: Path,
-    ranges_job: SegmentJob | None,
-    *,
-    progress_callback: "ProgressCallback | None",
-) -> SegmentJob | None:
-    """The job's ranges: the ones the user set win over the LTX auto split."""
-    if ranges_job is not None:
-        return ranges_job
-    return ltx_auto_split(config, session, input_video, output_video, progress_callback=progress_callback)
-
-
-def _auto_split_job(
-    config: SessionConfig,
-    input_video: Path,
-    output_video: Path,
-    scan: "Callable[[SpliceSource], tuple[SegmentRange, ...]] | None",
-) -> SegmentJob | None:
-    """The auto split job from the saved split, else from ``scan``; with ``scan`` None only
-    a saved split counts."""
-    from jasna.job_resume import ResumeJob
-    from jasna.media.splice import SmartRenderCompatibilityError
-
-    if config.ltx_auto_split_percent is None or config.restoration_model_name != "ltx":
-        return None
-    try:
-        spliced = splice_source(config, input_video, output_video)
-        _require_ltx_cuts(config, spliced)
-    except SmartRenderCompatibilityError as exc:
-        logger.warning("%s: LTX auto split skipped (%s); restoring the whole video with LTX", input_video.name, exc)
-        return None
-    checkpoint = ResumeJob(config, input_video, output_video, spliced.metadata, None)
-    segments = checkpoint.saved_split()
-    if segments is not None:
-        logger.info("Reusing saved LTX auto split for %s", input_video.name)
-    elif scan is None:
-        return None
-    else:
-        segments = scan(spliced)
-        checkpoint.save_split(segments)
-    if not segments:
-        logger.warning("%s: LTX auto split found no mosaics; restoring the whole video with LTX", input_video.name)
-        return None
-    try:
-        job = plan_segment_job(config, input_video, spliced, segments)
-    except SmartRenderCompatibilityError as exc:
-        logger.warning("%s: LTX auto split skipped (%s); restoring the whole video with LTX", input_video.name, exc)
-        return None
-    mosaic_seconds = sum(segment.duration for segment in segments)
-    ltx_seconds = sum(segment.duration for segment in segments if segment.restoration.model == "ltx")
-    logger.info(
-        "%s: LTX auto split: %.0f s with mosaics, %.0f s (%.0f%%) of it with LTX",
-        input_video.name,
-        mosaic_seconds,
-        ltx_seconds,
-        ltx_seconds / mosaic_seconds * 100,
+    return scan_mosaic_sizes(
+        session.detection_model_for(config),
+        input_video,
+        metadata,
+        stereo=resolve_vr_mode(config.vr_mode, metadata, input_video).layout(metadata),
+        batch_size=config.batch_size,
+        device=session.device,
+        decode_backend=config.decode_backend,
+        deinterlace=config.deinterlace,
+        disable_progress=config.disable_progress,
+        on_progress=on_progress,
     )
-    return job
 
 
 def find_resume_output(
@@ -661,7 +635,7 @@ def find_resume_output(
     """The output whose saved work continues this job, so it wins over GUI file conflicts
     (idea from #415), including an earlier auto-rename. The job is derived as a run derives
     it; ranges that cannot be restored in parts raise as the run would."""
-    from jasna.job_resume import ResumeJob, ResumeMismatchError, saved_outputs
+    from jasna.job_resume import ResumeJob, saved_outputs
     from jasna.media.probe import get_video_meta_data
 
     candidates = saved_outputs(config, output)
@@ -669,13 +643,7 @@ def find_resume_output(
         return None
     metadata = get_video_meta_data(str(source))
     for saved in candidates:
-        try:
-            job = (
-                plan_segment_job(config, source, splice_source(config, source, saved), segments) if segments
-                else _auto_split_job(config, source, saved, None)
-            )
-        except ResumeMismatchError:
-            continue
+        job = plan_segment_job(config, source, splice_source(config, source, saved), segments) if segments else None
         checkpoint = (
             ResumeJob(config, source, saved, metadata, None) if job is None
             else ResumeJob(job.config, source, saved, metadata, job.splice_plan)
@@ -694,8 +662,10 @@ def build_pipeline(
     progress_callback: Callable | None = None,
     segments: "tuple[SegmentRange, ...] | None" = None,
     splice_plan: "SplicePlan | None" = None,
+    source_metadata: "VideoMetadata | None" = None,
 ) -> "Pipeline":
-    """A per-video ``Pipeline``; the session first loads any model the segments ask for."""
+    """A per-video ``Pipeline``; the session first loads any model the segments ask for.
+    ``source_metadata`` is the restoration metadata a plan already probed."""
     from jasna.pipeline import Pipeline
     from jasna.segments import job_models
 
@@ -710,6 +680,7 @@ def build_pipeline(
         progress_callback=progress_callback,
         segments=segments,
         splice_plan=splice_plan,
+        source_metadata=source_metadata,
     )
 
 
@@ -733,4 +704,5 @@ def build_job_pipeline(
         progress_callback=progress_callback,
         segments=segment_job.splice_plan.segments,
         splice_plan=segment_job.splice_plan,
+        source_metadata=segment_job.metadata,
     )

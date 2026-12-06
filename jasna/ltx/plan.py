@@ -1,8 +1,10 @@
 """The LTX restoration plan of a video: its mosaic tracks (``tracks.py``), each with one zooming
-camera sliced into 121-frame windows (``windows.py``) on a 512 px canvas, or 768 px for large
-mosaics when allowed. Windows of a track are denoised together and share their overlapping
-latent frames. Stereo VR (side by side or top/bottom) plans the left eye on its own and gives
-the right eye twins of its tracks (``stereo_plan.py``).
+camera sliced into 121-frame windows (a track that fits one window gets a shorter one,
+``windows.py``) on a 512 px canvas, or 768 px for large mosaics when allowed. Windows of a
+track are denoised together and share their overlapping latent frames. With routing on, a track
+whose mosaic stays small is restored by BasicVSR++ on 256 px crops instead (``track_restorer``).
+Stereo VR (side by side or top/bottom) plans the left eye on its own and gives the right eye
+twins of its tracks (``stereo_plan.py``).
 """
 
 from __future__ import annotations
@@ -11,9 +13,12 @@ import itertools
 from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
+from jasna.crop_buffer import compute_enlarged_bbox, restoration_resize_shapes
 from jasna.ltx.camera import (
     PLAN_CANVAS,
+    Box,
     WINDOW_FRAMES,
     CropFrame,
     feather_pixels,
@@ -35,12 +40,15 @@ from jasna.ltx.tracks import (
     restart_cameras,
     support_box,
 )
-from jasna.ltx.windows import Window, window_starts
+from jasna.ltx.windows import Window, track_window_frames, window_starts
 from jasna.tracking.clip_tracker import shorter_than_min_duration
 from jasna.vr180 import StereoLayout
 
 LARGE_CANVAS = 768
 LARGE_CANVAS_MIN_SIDE = 640
+BASICVSRPP_CANVAS = 256
+
+Restorer = Literal["ltx", "basicvsrpp"]
 
 
 @dataclass(frozen=True)
@@ -51,17 +59,38 @@ class TrackPlan:
     presence: tuple[float, ...]  # per frame: the track's share of its area, below 1 during a handover
     windows: tuple[Window, ...]
     window_hop: int
+    restorer: Restorer
 
     @property
     def stop(self) -> int:
         return self.start + len(self.polygons)
 
 
+def ltx_plans(plans: Sequence[TrackPlan]) -> list[TrackPlan]:
+    return [plan for plan in plans if plan.restorer == "ltx"]
+
+
+def track_restorer(boxes: Sequence[Box], *, frame_h: int, basicvsrpp_below: float | None) -> Restorer:
+    """BasicVSR++ for a track whose largest mosaic box side over its whole life stays under
+    ``basicvsrpp_below`` of the frame (eye) height; LTX otherwise, or with no threshold."""
+    if basicvsrpp_below is None:
+        return "ltx"
+    largest = max(max(x2 - x1, y2 - y1) for x1, y1, x2, y2 in boxes)
+    return "basicvsrpp" if largest < basicvsrpp_below * frame_h else "ltx"
+
+
 def plan_summary(frames: int, cuts: int, plans: Sequence[TrackPlan]) -> str:
     canvases = Counter(window.canvas for plan in plans for window in plan.windows)
-    summary = f"LTX plan: {frames} frames, {cuts} scene cuts, {len(plans)} tracks, {canvases.total()} windows"
+    restorers = Counter(plan.restorer for plan in plans)
+    summary = (
+        f"LTX plan: {frames} frames, {cuts} scene cuts, {len(plans)} tracks ({restorers['ltx']} LTX, "
+        f"{restorers['basicvsrpp']} BasicVSR++), {canvases.total()} windows"
+    )
     if canvases:
         summary += ": " + ", ".join(f"{count} at {canvas}" for canvas, count in sorted(canvases.items()))
+    short = Counter(window.frames for plan in plans for window in plan.windows if window.frames < WINDOW_FRAMES)
+    if short:
+        summary += "; short windows: " + ", ".join(f"{count} of {frames} frames" for frames, count in sorted(short.items()))
     return summary
 
 
@@ -97,6 +126,19 @@ def handover_presence(frames: int, lead_in: int, lead_out: int) -> tuple[float, 
     return tuple([0.0] * (lead_in - blend_in) + ramp_in + [1.0] * frames + ramp_out)
 
 
+def basicvsrpp_crops(crop_boxes: Sequence[tuple[int, int, int, int]]) -> tuple[CropFrame, ...]:
+    """One window's crops on the BasicVSR++ input, resized as its own pipeline resizes a clip
+    and reflect-padded to ``BASICVSRPP_CANVAS``."""
+    shapes = [(y2 - y1, x2 - x1) for x1, y1, x2, y2 in crop_boxes]
+    crops = []
+    for crop_box, (height, width) in zip(crop_boxes, restoration_resize_shapes(shapes, BASICVSRPP_CANVAS)):
+        top, left = (BASICVSRPP_CANVAS - height) // 2, (BASICVSRPP_CANVAS - width) // 2
+        crops.append(
+            CropFrame(crop_box, (height, width), (top, BASICVSRPP_CANVAS - height - top, left, BASICVSRPP_CANVAS - width - left))
+        )
+    return tuple(crops)
+
+
 def track_canvas(camera: Sequence[CropFrame], *, large_canvas: bool) -> int:
     """768 for a track whose largest crop is over 640 px (when allowed), else 512."""
     if large_canvas and max(crop.side for crop in camera) > LARGE_CANVAS_MIN_SIDE:
@@ -113,25 +155,33 @@ def plan_track(
     frame_h: int,
     large_canvas: bool,
     window_hop: int,
+    restorer: Restorer,
 ) -> TrackPlan:
     lead_in, lead_out = lead
     own = list(filled_frames(track).values())
     groups = [own[0]] * lead_in + own + [own[-1]] * lead_out
     polygons = [group.polygons for group in groups]
     start = track.first - lead_in
-    boxes = [support_box(group, frame_w, frame_h) for group in groups]
-    camera = track_camera(boxes, frame_w=frame_w, frame_h=frame_h, feather=feather_pixels(frame_h))
-    canvas = track_canvas(camera, large_canvas=large_canvas)
-    if canvas != PLAN_CANVAS:
-        camera = [letterbox(crop.crop_box, canvas) for crop in camera]
+    if restorer == "basicvsrpp":
+        # Crops of the BasicVSR++ pipeline: the wider LTX camera would shrink the mosaic on the 256 px input.
+        crop_boxes = [compute_enlarged_bbox(group.box, frame_h, frame_w) for group in groups]
+        window_crops = lambda local: basicvsrpp_crops(crop_boxes[local : local + WINDOW_FRAMES])
+    else:
+        boxes = [support_box(group, frame_w, frame_h) for group in groups]
+        camera = track_camera(boxes, frame_w=frame_w, frame_h=frame_h, feather=feather_pixels(frame_h))
+        canvas = track_canvas(camera, large_canvas=large_canvas)
+        if canvas != PLAN_CANVAS:
+            camera = [letterbox(crop.crop_box, canvas) for crop in camera]
+        window_crops = lambda local: tuple(camera[local : local + WINDOW_FRAMES])
+    frames = track_window_frames(len(polygons)) if restorer == "ltx" else WINDOW_FRAMES
     windows = tuple(
         Window(
             index=first_index + offset,
             track_id=track.track_id,
             start=start + local,
             real_frames=min(WINDOW_FRAMES, len(polygons) - local),
-            crops=tuple(camera[local : local + WINDOW_FRAMES]),
-            noise=first_index + offset,
+            crops=window_crops(local),
+            frames=frames,
         )
         for offset, local in enumerate(window_starts(len(polygons), window_hop))
     )
@@ -142,6 +192,7 @@ def plan_track(
         presence=handover_presence(len(own), lead_in, lead_out),
         windows=windows,
         window_hop=window_hop,
+        restorer=restorer,
     )
 
 
@@ -157,6 +208,7 @@ def _plan_eye(
     window_hop: int,
     max_gap: int,
     min_duration: int,
+    basicvsrpp_below: float | None,
 ) -> list[TrackPlan]:
     groups = [group_regions(regions) for regions in regions_per_frame]
     tracks = rejoin_across_cover(
@@ -180,6 +232,9 @@ def _plan_eye(
             frame_h=frame_h,
             large_canvas=large_canvas,
             window_hop=window_hop,
+            restorer=track_restorer(
+                [group.box for group in track.frames.values()], frame_h=frame_h, basicvsrpp_below=basicvsrpp_below
+            ),
         )
         plans.append(plan)
     return plans
@@ -200,14 +255,20 @@ def plan_video(
     window_hop: int,
     max_gap: int,
     min_duration: int,
+    basicvsrpp_below: float | None,
 ) -> list[TrackPlan]:
     """Every mosaic track of a video with its windows, in window-index order.
     Tracks bridge detection gaps up to ``max_gap`` frames (``track_max_gap``); a track
     spanning fewer than ``min_duration`` frames is dropped before size-run cuts, so a short
     piece of a longer track is never dropped. Stereo VR (``stereo``) plans the left eye on
     its own, gives each left track a right-eye twin (``right_eye_twins``) and plans the
-    right-eye mosaics no twin covers on their own; no track or crop crosses into the other eye."""
-    settings = dict(large_canvas=large_canvas, window_hop=window_hop, max_gap=max_gap, min_duration=min_duration)
+    right-eye mosaics no twin covers on their own; no track or crop crosses into the other eye.
+    ``basicvsrpp_below`` routes small tracks to BasicVSR++ (``track_restorer``); a twin keeps
+    its left track's restorer."""
+    settings = dict(
+        large_canvas=large_canvas, window_hop=window_hop, max_gap=max_gap, min_duration=min_duration,
+        basicvsrpp_below=basicvsrpp_below,
+    )
     if stereo is None:
         return _plan_eye(regions_per_frame, cuts, first_track=0, first_index=0, frame_w=frame_w, frame_h=frame_h, **settings)
     dx, dy = stereo.right_offset

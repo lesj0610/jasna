@@ -7,14 +7,14 @@ import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import numpy as np
 import torch
 
 from jasna.job_resume import write_json
 from jasna.ltx.camera import CropFrame
-from jasna.ltx.plan import LARGE_CANVAS, TrackPlan
+from jasna.ltx.plan import LARGE_CANVAS, Restorer, TrackPlan
 from jasna.ltx.spans import LtxSpan
 from jasna.ltx.windows import Window
 from jasna.os_utils import atomic_write
@@ -22,8 +22,12 @@ from jasna.os_utils import atomic_write
 if TYPE_CHECKING:
     from jasna.ltx.restore import PreparedSpan
 
+RESTORERS: tuple[Restorer, ...] = get_args(Restorer)
+
+
 class LatentStore:
-    """Window latents of one segment on disk, keyed by window index."""
+    """Window latents of one segment on disk, keyed by window index; a BasicVSR++ window's
+    final is its restored uint8 frames."""
 
     def __init__(self, directory: Path, kind: str) -> None:
         self._directory = directory
@@ -33,8 +37,9 @@ class LatentStore:
         return self._directory / f"{index:06d}.{self._kind}.pt"
 
     def put(self, index: int, latent: torch.Tensor) -> None:
+        stored = latent.cpu() if latent.dtype == torch.uint8 else latent.to("cpu", torch.bfloat16)
         with atomic_write(self._path(index), "wb") as stream:
-            torch.save(latent.to("cpu", torch.bfloat16).contiguous(), stream)
+            torch.save(stored.contiguous(), stream)
 
     def has(self, index: int) -> bool:
         return self._path(index).is_file()
@@ -110,15 +115,19 @@ def plans_to_arrays(segments: Sequence[Sequence[TrackPlan]]) -> dict[str, np.nda
     return {
         "segments": np.array(len(segments)),
         "tracks": np.array(
-            [(s, plan.track_id, plan.start, plan.window_hop, len(plan.polygons)) for s, plan in plans], dtype=np.int64
-        ).reshape(-1, 5),
+            [
+                (s, plan.track_id, plan.start, plan.window_hop, len(plan.polygons), RESTORERS.index(plan.restorer))
+                for s, plan in plans
+            ],
+            dtype=np.int64,
+        ).reshape(-1, 6),
         "presence": np.array([value for _, plan in plans for value in plan.presence], dtype=np.float64),
         "frame_polygons": np.array([len(frame) for _, plan in plans for frame in plan.polygons], dtype=np.int64),
         "polygon_points": np.array([len(polygon) for polygon in polygons], dtype=np.int64),
         "polygon_float": np.array([polygon.dtype == np.float64 for polygon in polygons], dtype=bool),
         "points": np.concatenate([np.zeros((0, 2)), *polygons]),
         "windows": np.array(
-            [(t, w.index, w.track_id, w.start, w.real_frames, w.noise) for t, w in windows], dtype=np.int64
+            [(t, w.index, w.track_id, w.start, w.real_frames, w.frames) for t, w in windows], dtype=np.int64
         ).reshape(-1, 6),
         "crops": np.array(
             [(*c.crop_box, *c.resize_hw, *c.pad) for _, w in windows for c in w.crops], dtype=np.int64
@@ -135,14 +144,15 @@ def plans_from_arrays(arrays: Mapping[str, np.ndarray]) -> list[list[TrackPlan]]
     presence = iter(arrays["presence"].tolist())
     crops = iter(CropFrame(tuple(c[:4]), tuple(c[4:6]), tuple(c[6:])) for c in arrays["crops"].tolist())
     windows: dict[int, list[Window]] = {}
-    for t, index, track_id, start, real_frames, noise in arrays["windows"].tolist():
+    for t, index, track_id, start, real_frames, frames in arrays["windows"].tolist():
         windows.setdefault(t, []).append(
-            Window(index, track_id, start, real_frames, tuple(itertools.islice(crops, real_frames)), noise)
+            Window(index, track_id, start, real_frames, tuple(itertools.islice(crops, real_frames)), frames)
         )
     segments: list[list[TrackPlan]] = [[] for _ in range(int(arrays["segments"]))]
-    for t, (s, track_id, start, window_hop, frames) in enumerate(arrays["tracks"].tolist()):
+    for t, (s, track_id, start, window_hop, frames, restorer) in enumerate(arrays["tracks"].tolist()):
         frame_tuples = tuple(tuple(itertools.islice(polygons, next(frame_polygons))) for _ in range(frames))
         segments[s].append(TrackPlan(
             track_id, start, frame_tuples, tuple(itertools.islice(presence, frames)), tuple(windows.get(t, ())), window_hop,
+            RESTORERS[restorer],
         ))
     return segments

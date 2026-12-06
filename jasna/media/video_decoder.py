@@ -1,6 +1,8 @@
+import itertools
 import logging
 import math
 import threading
+from collections import deque
 from fractions import Fraction
 from queue import Full, Queue
 from typing import Callable, Iterator, Literal, TypeVar
@@ -13,16 +15,19 @@ from av.video.reformatter import ColorRange as AvColorRange, VideoReformatter
 from jasna.accelerator import (
     AcceleratorVendor,
     current_stream,
+    new_event,
     new_stream,
     set_device,
     stream_context,
     vendor_for_device,
 )
 from jasna.media.container_utils import demux_video, idle_decoder_threads, keyframe_seek_pts
-from jasna.media.probe import VideoMetadata, resolve_video_start_pts
+from jasna.media.deinterlace import Deinterlacer
+from jasna.media.probe import FieldOrder, VideoMetadata, resolve_video_start_pts
 from jasna.media.cuda_kernel import create_stream, destroy_stream
 from jasna.media.yuv_to_rgb import YuvToRgbConverter
-from jasna.session_config import DecodeBackendName
+from jasna.segments import format_timestamp
+from jasna.session_config import DecodeBackendName, DeinterlaceName
 
 log = logging.getLogger(__name__)
 
@@ -128,11 +133,35 @@ def _shown_frames(
         index += 1
 
 
+def _shown_frames_led_by_the_one_before(
+    decoded: Iterator[T], pts_of: Callable[[T], int | None], start_pts: int, first_pts: int
+) -> Iterator[T]:
+    """The frames from ``first_pts`` on, led by the last one from ``start_pts`` on that comes
+    before them: after a seek, deinterlacing reads it as the first shown frame's previous one."""
+    before = None
+    for frame in _shown_frames(decoded, pts_of, start_pts, 1):
+        pts = pts_of(frame)
+        if pts is not None and pts < first_pts:
+            before = frame
+            continue
+        if before is not None:
+            yield before
+            before = None
+        yield frame
+
+
 def _first_shown_pts(seek_ts: float | None, start_pts: int, time_base: Fraction) -> int:
     """The pts ``frames(seek_ts)`` starts at: ``seek_ts`` seconds past the stream start."""
     if seek_ts is None:
         return start_pts
     return start_pts + max(0, round(seek_ts / time_base))
+
+
+def _position_in_file(pts: int | None, start_pts: int, time_base: Fraction) -> str:
+    """`` near HH:MM:SS`` for a decode error, so users can check or cut that part; "" when unknown."""
+    if pts is None:
+        return ""
+    return f" near {format_timestamp(float((pts - start_pts) * time_base), milliseconds=False)}"
 
 
 def _vali_seek_seconds(seek_ts: float, start_pts: int, time_base: Fraction) -> float:
@@ -144,6 +173,109 @@ def _vali_seek_seconds(seek_ts: float, start_pts: int, time_base: Fraction) -> f
     the target. VALI rounds to whole microseconds, so floor to one: rounding up past a frame on a
     finer time base skipped it (issue #709)."""
     return math.floor((seek_ts + float(min(start_pts, 0) * time_base)) * 1_000_000) / 1_000_000
+
+
+class _CudaArray:
+    __cuda_array_interface__: dict
+
+
+def _device_plane(ptr: int, rows: int, columns: int, pitch: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """A view of a decoder-owned device plane: ``rows`` x ``columns`` samples, rows ``pitch`` bytes apart."""
+    item = dtype.itemsize
+    plane = _CudaArray()
+    plane.__cuda_array_interface__ = {
+        "data": (ptr, False),
+        "shape": (rows, columns),
+        "strides": (pitch, item),
+        "typestr": "<u2" if item == 2 else "|u1",
+        "version": 3,
+    }
+    return torch.as_tensor(plane, device=device)
+
+
+def _write_planes(slot: torch.Tensor, height: int, y: torch.Tensor, uv: torch.Tensor) -> None:
+    slot[:height].copy_(y)
+    slot[height:].copy_(uv)
+
+
+def _pts_after_last_frame(last: int, before: int | None, frame_interval: int) -> int:
+    """FFmpeg's next pts after the last frame: one more step of the last interval; after a lone
+    frame, one ``frame_interval``."""
+    return last + (frame_interval if before is None else last - before)
+
+
+def _coded_frame_interval(metadata: VideoMetadata) -> int:
+    """One frame of the file, in its own time base."""
+    coded_fps = metadata.video_fps_exact / 2 if metadata.field_rate else metadata.video_fps_exact
+    return round(1 / (coded_fps * metadata.coded_time_base))
+
+
+# A frame's device luma plane, its interleaved chroma plane (half the rows, full width) and its pts.
+# Each frame's planes stay valid until the next frame is taken: read them on the frame's stream first.
+FramePlanes = tuple[torch.Tensor, torch.Tensor, int]
+
+
+def _deinterlaced_planes(
+    planes: Iterator[FramePlanes],
+    first_pts: int,
+    deinterlacer: Deinterlacer,
+    frame_stride: int,
+    metadata: VideoMetadata,
+    stream,
+) -> Iterator[FramePlanes]:
+    """The deinterlaced frames from ``first_pts`` on, in ``deinterlacer.output``. Every decoded
+    frame goes into ``deinterlacer.slot()`` on ``stream``; frames before ``first_pts`` (from a
+    seek's keyframe on) only fill the ring, so the first shown frame is filtered as in a pass from
+    the start. Every ``frame_stride``th shown frame is rebuilt, one frame behind the decoder. At
+    field rate each field is a frame of its own, at FFmpeg's ``send_field`` pts in half the time
+    base: ``2 * pts``, then the sum of the frame's and the next frame's pts, so the last field
+    ends where the source does."""
+    height = deinterlacer.height
+    y, uv = deinterlacer.output[:height], deinterlacer.output[height:]
+    output_index = 0
+
+    def rebuilt(pts: int, next_pts: int) -> Iterator[FramePlanes]:
+        nonlocal output_index
+        for field, field_pts in enumerate((2 * pts, pts + next_pts) if metadata.field_rate else (pts,)):
+            if output_index % frame_stride == 0:
+                with stream_context(stream):
+                    deinterlacer.rebuild(field)
+                yield y, uv, field_pts
+            output_index += 1
+
+    before = previous = None
+    for frame_y, frame_uv, pts in planes:
+        with stream_context(stream):
+            _write_planes(deinterlacer.slot(), height, frame_y, frame_uv)
+            ready = deinterlacer.push()
+        if ready and previous >= first_pts:
+            yield from rebuilt(previous, pts)
+        before, previous = previous, pts
+    if deinterlacer.finish() and previous >= first_pts:
+        yield from rebuilt(previous, _pts_after_last_frame(previous, before, _coded_frame_interval(metadata)))
+
+
+def _rgb_batches(
+    planes: Iterator[FramePlanes],
+    converter: YuvToRgbConverter,
+    batch_size: int,
+    device: torch.device,
+    stream,
+    new_batch,
+) -> Iterator[tuple[torch.Tensor, list[int]]]:
+    """``planes`` converted into RGB batches on ``stream``, each synced before it leaves."""
+    height, width = converter.height, converter.width
+    while True:
+        batch = new_batch(batch_size, height, width, device, stream)
+        pts: list[int] = []
+        with stream_context(stream):
+            for y, uv, frame_pts in itertools.islice(planes, batch_size):
+                converter.convert_into(y, uv.view(height // 2, width // 2, 2), batch[len(pts)])
+                pts.append(frame_pts)
+        if not pts:
+            return
+        stream.synchronize()
+        yield batch[: len(pts)], pts
 
 
 class BatchPrefetcher:
@@ -231,6 +363,7 @@ class _ValiFrameSource:
         device: torch.device,
         metadata: VideoMetadata,
         frame_stride: int,
+        field_order: FieldOrder | None,
     ):
         import python_vali as vali
 
@@ -245,7 +378,9 @@ class _ValiFrameSource:
         self.device = device
         self.metadata = metadata
         self.frame_stride = frame_stride
-        self.start_pts = metadata.start_pts
+        self.field_order = field_order
+        self.start_pts = metadata.coded_start_pts
+        self._last_pts: int | None = None
         self.decoder = None
         self.surface = None
         self._raw_stream, self.stream = _create_blocking_cuda_stream(device)
@@ -286,14 +421,18 @@ class _ValiFrameSource:
         success, details = self.decoder.DecodeSingleSurfaceAsyncDetailed(
             self.surface, self._pkt_data, seek_ctx
         )
+        if seek_ctx is not None:
+            self._last_pts = None
         if success:
             if details.message:
                 log.warning("Recovered video corruption in %s: %s", self.file, details.message)
-            return self._pkt_data.pts
+            self._last_pts = self._pkt_data.pts
+            return self._last_pts
         if details.info == self._vali.TaskExecInfo.END_OF_STREAM:
             return None
+        position = _position_in_file(self._last_pts, self.start_pts, self.metadata.coded_time_base)
         raise VideoDecodeError(
-            f"Failed to decode {self.file} ({details.info.name}): "
+            f"Failed to decode {self.file}{position} ({details.info.name}): "
             f"{details.message or details.info.name}"
         )
 
@@ -306,6 +445,28 @@ class _ValiFrameSource:
             self.is_10bit,
             self.device,
         )
+        dtype = torch.uint16 if self.is_10bit else torch.uint8
+        y = _device_plane(self._y_ptr, self.height, self.width, self._pitch, dtype, self.device)
+        uv = _device_plane(self._uv_ptr, self.height // 2, self.width, self._pitch, dtype, self.device)
+        first_pts = _first_shown_pts(seek_ts, self.start_pts, self.metadata.coded_time_base)
+        if self.field_order is None:
+            shown = _shown_frames(self._decoded_pts_from(seek_ts), lambda pts: pts, first_pts, self.frame_stride)
+            planes = ((y, uv, pts) for pts in shown)
+        else:
+            # VALI starts at the seek target itself, so the frame before it needs a seek one frame earlier.
+            frame_seconds = float(_coded_frame_interval(self.metadata) * self.metadata.coded_time_base)
+            lead_seek_ts = None if seek_ts is None else max(0.0, seek_ts - frame_seconds)
+            decoded = _shown_frames(self._decoded_pts_from(lead_seek_ts), lambda pts: pts, self.start_pts, 1)
+            with stream_context(self.stream):
+                deinterlacer = Deinterlacer(self.height, self.width, self.is_10bit, self.field_order, self.device)
+            planes = _deinterlaced_planes(
+                ((y, uv, pts) for pts in decoded), first_pts, deinterlacer, self.frame_stride, self.metadata, self.stream
+            )
+        yield from _rgb_batches(planes, converter, self.batch_size, self.device, self.stream, _empty_batch)
+
+    def _decoded_pts_from(self, seek_ts: float | None) -> Iterator[int]:
+        """The pts of each frame decoded from the keyframe before ``seek_ts`` on, while that frame
+        is in ``self.surface``."""
         # VALI seeks in absolute stream seconds while the reader contract is
         # seconds past the stream start, so shift by the start offset. VALI's
         # own StartTime is unreliable (wrong scale), use the probed metadata.
@@ -316,7 +477,7 @@ class _ValiFrameSource:
         if seek_ts == 0 and self._first_pts is not None:
             seek_ts = None
         if seek_ts is not None:
-            start_pts, time_base = self.metadata.start_pts, self.metadata.time_base
+            start_pts, time_base = self.metadata.coded_start_pts, self.metadata.coded_time_base
             with av.open(self.file, metadata_errors="replace") as container:
                 seek_pts = keyframe_seek_pts(
                     container, container.streams.video[0], _first_shown_pts(seek_ts, start_pts, time_base)
@@ -324,32 +485,7 @@ class _ValiFrameSource:
             seek_ctx = self._vali.SeekContext(
                 seek_ts=_vali_seek_seconds(float((seek_pts - start_pts) * time_base), start_pts, time_base)
             )
-        shown = _shown_frames(
-            self._decoded_pts(seek_ctx),
-            lambda pts: pts,
-            _first_shown_pts(seek_ts, self.metadata.start_pts, self.metadata.time_base),
-            self.frame_stride,
-        )
-        exhausted = False
-        while not exhausted:
-            batch = _empty_batch(self.batch_size, self.height, self.width, self.device, self.stream)
-            pts: list[int] = []
-            while len(pts) < self.batch_size:
-                frame_pts = next(shown, None)
-                if frame_pts is None:
-                    exhausted = True
-                    break
-                converter.convert_surface_into(
-                    self._y_ptr,
-                    self._uv_ptr,
-                    self._pitch,
-                    batch[len(pts)],
-                    self.stream.cuda_stream,
-                )
-                pts.append(frame_pts)
-            if pts:
-                self.stream.synchronize()
-                yield batch[: len(pts)], pts
+        return self._decoded_pts(seek_ctx)
 
     def _decoded_pts(self, seek_ctx) -> Iterator[int]:
         """The pts of each decoded frame, while that frame is in ``self.surface``."""
@@ -387,6 +523,7 @@ class _PyAvFrameSource:
         frame_stride: int,
         vendor: AcceleratorVendor,
         software_only: bool,
+        field_order: FieldOrder | None,
     ):
         self.file = file
         self.batch_size = batch_size
@@ -395,6 +532,7 @@ class _PyAvFrameSource:
         self.frame_stride = frame_stride
         self.vendor = vendor
         self._software_only = software_only
+        self.field_order = field_order
         self._decoder_ctx = None
         self._raw_stream: int | None = None
         try:
@@ -429,7 +567,7 @@ class _PyAvFrameSource:
     def start_pts(self) -> int:
         return resolve_video_start_pts(
             self.video_stream.start_time,
-            self.metadata.start_pts,
+            self.metadata.coded_start_pts,
         )
 
     def _setup_amf_decoder(self, source_ctx) -> None:
@@ -542,8 +680,10 @@ class _PyAvFrameSource:
         except av.error.InvalidDataError as e:
             consecutive_errors += 1
             if consecutive_errors > CORRUPT_PACKET_TOLERANCE:
+                pts = packet.pts if packet.pts is not None else packet.dts
+                position = _position_in_file(pts, self.start_pts, self.video_stream.time_base)
                 raise VideoDecodeError(
-                    f"Failed to decode {self.file}: too many consecutive corrupt packets "
+                    f"Failed to decode {self.file}{position}: too many consecutive corrupt packets "
                     f"({consecutive_errors}): {e}"
                 ) from e
             log.warning("Recovered video corruption in %s: %s", self.file, e)
@@ -574,178 +714,152 @@ class _PyAvFrameSource:
                     continue
                 yield frame
 
-    def _read_group(self, decoded) -> list:
-        group = []
-        while len(group) < self.batch_size:
-            frame = next(decoded, None)
-            if frame is None:
-                break
-            group.append(frame)
-        return group
-
     def frames(self, seek_ts: float | None) -> Iterator[tuple[torch.Tensor, list[int]]]:
-        # The first decoded frame's format is the final backend decision: a codec
-        # can advertise a CUDA config and still fall back to software when
-        # hardware initialization rejects a profile or pixel format. Dispatch
-        # once here so neither per-frame loop carries a backend branch.
-        decoded = _shown_frames(
-            self._decoded_frames(seek_ts),
-            lambda frame: frame.pts,
-            _first_shown_pts(seek_ts, self.start_pts, self.video_stream.time_base),
-            self.frame_stride,
-        )
-        group = self._read_group(decoded)
-        if not group:
-            return
-        vendor = self.vendor
-        if (
-            vendor is AcceleratorVendor.NVIDIA
-            and group[0].format.name == "cuda"
-        ):
-            backend = self._frames_hardware(decoded, group)
+        first_pts = _first_shown_pts(seek_ts, self.start_pts, self.video_stream.time_base)
+        if self.field_order is None:
+            decoded = _shown_frames(self._decoded_frames(seek_ts), lambda frame: frame.pts, first_pts, self.frame_stride)
         else:
-            if vendor is AcceleratorVendor.NVIDIA and not self._software_only:
-                log.warning(
-                    "CUDA/NVDEC cannot decode %s (codec %s, %s); using FFmpeg "
-                    "software decoding and uploading frames to CUDA",
-                    self.file,
-                    self.metadata.codec_name,
-                    group[0].format.name,
-                )
-            backend = self._frames_software(decoded, group)
+            decoded = _shown_frames_led_by_the_one_before(
+                self._decoded_frames(seek_ts), lambda frame: frame.pts, self.start_pts, first_pts
+            )
+        device_planes = self._device_planes(decoded)
+        if device_planes is None:
+            return
+        ten_bit, stream, planes = device_planes
+        with stream_context(stream):
+            converter = YuvToRgbConverter(
+                self.height, self.width, self.metadata.color_space, self._full_range, ten_bit, self.device
+            )
+            if self.field_order is not None:
+                deinterlacer = Deinterlacer(self.height, self.width, ten_bit, self.field_order, self.device)
+                planes = _deinterlaced_planes(planes, first_pts, deinterlacer, self.frame_stride, self.metadata, stream)
+        new_batch = _empty_batch_on if self.vendor is AcceleratorVendor.AMD else _empty_batch
+        yield from _rgb_batches(planes, converter, self.batch_size, self.device, stream, new_batch)
 
-        # The backend generator now owns the first group. Drop this outer
-        # reference before yielding: retaining four 4K P010 NVDEC surfaces here
-        # for the reader's lifetime costs about 96 MiB of avoidable VRAM.
-        del group
-        yield from backend
+    def _device_planes(self, decoded: Iterator) -> tuple[bool, object, Iterator[FramePlanes]] | None:
+        """Whether ``decoded`` reads as 10-bit, the stream its planes are on, and its planes; None
+        when nothing decodes. The first frame's format is the final backend decision: a codec can
+        advertise a CUDA config and still fall back to software when hardware initialization
+        rejects a profile or pixel format."""
+        first = next(decoded, None)
+        if first is None:
+            return None
+        decoded = itertools.chain([first], decoded)
+        if self._is_hardware_frame(first):
+            return self._hardware_planes(decoded)
+        return self._software_planes(decoded, first)
 
-    def _frames_hardware(self, decoded, group: list) -> Iterator[tuple[torch.Tensor, list[int]]]:
-        # FFmpeg 8 maps NVDEC output on CUDA stream 0. Conversion runs in a
-        # blocking stream in that same context, so legacy-default-stream ordering
-        # makes the decoded writes visible before this kernel without a race.
-        # Decode one group ahead while conversion runs; keep both groups' frame
-        # references alive until conversion is synchronized so their mapped
-        # surfaces cannot be recycled underneath queued work.
-        converter = YuvToRgbConverter(
-            self.height,
-            self.width,
-            self.metadata.color_space,
-            self._full_range,
-            self.metadata.is_10bit,
-            self.device,
-        )
+    def _is_hardware_frame(self, frame) -> bool:
+        if self.vendor is AcceleratorVendor.NVIDIA and frame.format.name == "cuda":
+            return True
+        if self.vendor is AcceleratorVendor.NVIDIA and not self._software_only:
+            log.warning(
+                "CUDA/NVDEC cannot decode %s (codec %s, %s); using FFmpeg "
+                "software decoding and uploading frames to CUDA",
+                self.file,
+                self.metadata.codec_name,
+                frame.format.name,
+            )
+        return False
+
+    def _hardware_planes(self, decoded: Iterator) -> tuple[bool, object, Iterator[FramePlanes]]:
+        # FFmpeg 8 maps NVDEC output on CUDA stream 0. The planes are read in a blocking stream in
+        # that same context, so legacy-default-stream ordering makes the decoded writes visible
+        # first.
+        ten_bit = self.metadata.is_10bit
+        dtype = torch.uint16 if ten_bit else torch.uint8
         if self._raw_stream is None:
             self._raw_stream, self.stream = _create_blocking_cuda_stream(self.device)
-        while group:
-            batch = _empty_batch(len(group), self.height, self.width, self.device, self.stream)
-            pts = [frame.pts for frame in group]
-            with torch.cuda.stream(self.stream):
-                converter.convert_frames_into(group, batch, self.stream.cuda_stream)
+        stream = self.stream
+        height, width = self.height, self.width
 
-            next_group = self._read_group(decoded)
-            self.stream.synchronize()
-            group = next_group
-            yield batch, pts
+        def planes() -> Iterator[FramePlanes]:
+            # A released NVDEC frame goes back to FFmpeg's pool for a later frame, so each one is
+            # held until the reads queued on its planes have run.
+            held: deque = deque()
+            for frame in decoded:
+                y_plane, uv_plane = frame.planes
+                yield (
+                    _device_plane(y_plane.buffer_ptr, height, width, y_plane.line_size, dtype, self.device),
+                    _device_plane(uv_plane.buffer_ptr, height // 2, width, uv_plane.line_size, dtype, self.device),
+                    frame.pts,
+                )
+                read = new_event(self.device)
+                read.record(stream)
+                held.append((frame, read))
+                while held and held[0][1].query():
+                    held.popleft()
 
-    def _frames_software(self, decoded, group: list) -> Iterator[tuple[torch.Tensor, list[int]]]:
-        # Normalize CPU frames to the two layouts the CUDA conversion kernel
-        # accepts (NV12 for <=8-bit sources, P010 above), keeping the resolved
-        # matrix/range identical on both reformat sides so swscale changes only
-        # layout/subsampling/depth. The one authoritative YUV->RGB conversion
-        # stays in the CUDA kernel.
+        return ten_bit, stream, planes()
+
+    def _software_layout(self, frame) -> tuple[bool, str]:
+        """Whether CPU frames like ``frame`` upload as 10-bit, and the layout they upload in."""
         depth = max(
-            (component.bits for component in group[0].format.components if component.bits),
+            (component.bits for component in frame.format.components if component.bits),
             default=10 if self.metadata.is_10bit else 8,
         )
-        ten_bit = depth > 8
         if depth > 10:
             log.warning(
                 "Reducing %d-bit source %s to 10-bit P010 before CUDA upload", depth, self.file
             )
-        target_format = "p010le" if ten_bit else "nv12"
-        dtype = torch.uint16 if ten_bit else torch.uint8
-        bytes_per_sample = 2 if ten_bit else 1
+        return (True, "p010le") if depth > 8 else (False, "nv12")
 
+    def _normalized_planes(
+        self, reformatter: VideoReformatter, frame, target_format: str, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``frame`` as CPU luma and interleaved chroma planes in ``target_format``, cropped to
+        the frame width. Only layout, subsampling and depth change: the matrix and range stay."""
+        color_range = AvColorRange.JPEG if self._full_range else AvColorRange.MPEG
+        try:
+            normalized = reformatter.reformat(
+                frame,
+                width=self.width,
+                height=self.height,
+                format=target_format,
+                src_colorspace=self.metadata.color_space,
+                dst_colorspace=self.metadata.color_space,
+                src_color_range=color_range,
+                dst_color_range=color_range,
+            )
+        except av.FFmpegError as e:
+            raise VideoDecodeError(f"Failed to decode {self.file}: {e}") from e
+        bytes_per_sample = torch.empty((), dtype=dtype).element_size()
+        y_plane, uv_plane = normalized.planes
+        y = torch.frombuffer(y_plane, dtype=dtype).reshape(
+            self.height, y_plane.line_size // bytes_per_sample
+        )[:, : self.width]
+        uv = torch.frombuffer(uv_plane, dtype=dtype).reshape(
+            self.height // 2, uv_plane.line_size // bytes_per_sample
+        )[:, : self.width]
+        return y, uv
+
+    def _software_planes(self, decoded: Iterator, first) -> tuple[bool, object, Iterator[FramePlanes]]:
+        # CPU frames are normalized to the two layouts the conversion kernel accepts (NV12 for
+        # <=8-bit sources, P010 above) and uploaded into a device frame on a private stream. The
+        # upload is a blocking copy from pageable memory: a pinned staging ring measured slower.
+        # AMD (issue #252) uploads into one device frame per batch frame; NVIDIA reuses one, since
+        # stream order already starts the next upload after the reads of the last.
+        ten_bit, target_format = self._software_layout(first)
+        dtype = torch.uint16 if ten_bit else torch.uint8
         stream = new_stream(self.device)
+        height, width = self.height, self.width
         with stream_context(stream):
-            converter = YuvToRgbConverter(
-                self.height,
-                self.width,
-                self.metadata.color_space,
-                self._full_range,
-                ten_bit,
-                self.device,
+            device_frames = torch.empty(
+                (self.batch_size if self.vendor is AcceleratorVendor.AMD else 1, height + height // 2, width),
+                dtype=dtype,
+                device=self.device,
             )
         reformatter = VideoReformatter()
-        color_range = AvColorRange.JPEG if self._full_range else AvColorRange.MPEG
-        H, W = self.height, self.width
 
-        # AMD (issue #252): one device YUV plane per batch frame on a private stream;
-        # each batch is allocated from that stream's pool, so the conversion never waits
-        # for other threads' work, and the consumer records its own stream on it.
-        # NVIDIA: one staging frame on a private stream (H2D+convert ordered so the next
-        # overwrite starts only after the prior kernel consumed it); the batch comes from
-        # the caller's stream.
-        pinned = torch.empty((self.batch_size, H + H // 2, W), dtype=dtype, pin_memory=True)
-        if self.vendor is AcceleratorVendor.AMD:
-            with stream_context(stream):
-                device_yuv = torch.empty(
-                    (self.batch_size, H + H // 2, W), dtype=dtype, device=self.device
-                )
-            staging = None
-            new_batch = _empty_batch_on
-        else:
-            device_yuv = None
-            staging = torch.empty((H + H // 2, W), dtype=dtype, device=self.device)
-            new_batch = _empty_batch
+        def planes() -> Iterator[FramePlanes]:
+            for index, frame in enumerate(decoded):
+                y, uv = self._normalized_planes(reformatter, frame, target_format, dtype)
+                device_frame = device_frames[index % len(device_frames)]
+                with stream_context(stream):
+                    _write_planes(device_frame, height, y, uv)
+                yield device_frame[:height], device_frame[height:], frame.pts
 
-        while group:
-            batch = new_batch(len(group), H, W, self.device, stream)
-            pts = [frame.pts for frame in group]
-            for i, frame in enumerate(group):
-                try:
-                    normalized = reformatter.reformat(
-                        frame,
-                        width=W,
-                        height=H,
-                        format=target_format,
-                        src_colorspace=self.metadata.color_space,
-                        dst_colorspace=self.metadata.color_space,
-                        src_color_range=color_range,
-                        dst_color_range=color_range,
-                    )
-                except av.FFmpegError as e:
-                    raise VideoDecodeError(f"Failed to decode {self.file}: {e}") from e
-                y_plane, uv_plane = normalized.planes
-                y = torch.frombuffer(y_plane, dtype=dtype).reshape(
-                    H, y_plane.line_size // bytes_per_sample
-                )[:, :W]
-                uv = torch.frombuffer(uv_plane, dtype=dtype).reshape(
-                    H // 2, uv_plane.line_size // bytes_per_sample
-                )[:, :W]
-                pinned[i, :H].copy_(y)
-                pinned[i, H:].copy_(uv)
-
-            with stream_context(stream):
-                # Shared copy/convert loop: AMD uses a per-frame plane from the
-                # batch device buffer; NVIDIA reuses the single staging frame
-                # (H2D + convert ordered on the private stream so the next
-                # overwrite starts only after the prior kernel consumed it).
-                for i in range(len(group)):
-                    plane = staging if staging is not None else device_yuv[i]
-                    plane.copy_(pinned[i], non_blocking=True)
-                    converter.convert_into(
-                        plane[:H],
-                        plane[H:].view(H // 2, W // 2, 2),
-                        batch[i],
-                    )
-
-            next_group = self._read_group(decoded)
-            # Sync the private stream before yield so consumers never see in-flight planes.
-            stream.synchronize()
-            group = next_group
-            yield batch, pts
+        return ten_bit, stream, planes()
 
 
 class VideoReader:
@@ -758,6 +872,7 @@ class VideoReader:
         *,
         frame_stride: int = 1,
         decode_backend: DecodeBackendName = "auto",
+        deinterlace: DeinterlaceName,
     ):
         frame_stride = int(frame_stride)
         if frame_stride <= 0:
@@ -768,6 +883,7 @@ class VideoReader:
         self.metadata = metadata
         self.frame_stride = frame_stride
         self.decode_backend = decode_backend
+        self.field_order = None if deinterlace == "off" else metadata.interlaced_field_order
         self.vendor = vendor_for_device(device)
         self._source: _ValiFrameSource | _PyAvFrameSource | None = None
         self._prefetcher: BatchPrefetcher | None = None
@@ -776,6 +892,8 @@ class VideoReader:
         current_stream(self.device)
         backend = self.decode_backend
         path = _decode_path(backend, self.metadata.codec_name, self.vendor)
+        if self.field_order is not None:
+            log.info("Deinterlacing %s (%s)", self.file, self.field_order)
         if path == "vali":
             if self.vendor is AcceleratorVendor.NVIDIA:
                 try:
@@ -785,6 +903,7 @@ class VideoReader:
                         self.device,
                         self.metadata,
                         self.frame_stride,
+                        self.field_order,
                     )
                 except (ImportError, RuntimeError, ValueError) as exc:
                     if backend == "vali":
@@ -810,6 +929,7 @@ class VideoReader:
             self.frame_stride,
             self.vendor,
             path == "pyav-sw",
+            self.field_order,
         )
         self.width = self._source.width
         self.height = self._source.height
@@ -817,7 +937,8 @@ class VideoReader:
 
     @property
     def start_pts(self) -> int:
-        return self._source.start_pts
+        """In the units of the pts ``frames()`` yields, which count fields with ``field_rate``."""
+        return self._source.start_pts * (2 if self.metadata.field_rate else 1)
 
     def __exit__(self, exc_type, exc_value, traceback):
         if isinstance(self._source, _PyAvFrameSource):

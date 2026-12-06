@@ -27,7 +27,7 @@ def test_legacy_codec_spellings_normalized(legacy, canonical):
 
 
 def test_unknown_codec_falls_back_to_hevc():
-    assert _migrate_preset_dict({"codec": "prores"})["codec"] == "hevc"
+    assert _migrate_preset_dict({"codec": "vp9"})["codec"] == "hevc"
 
 
 def test_custom_cq_moves_to_literal_preset_field():
@@ -73,3 +73,18 @@ def test_the_old_less_overlap_switch_becomes_the_matching_ltx_overlap(less_overl
 
 def test_presets_saved_before_frame_generation_load_with_it_off():
     assert AppSettings(**_migrate_preset_dict({"codec": "hevc", "retarget_high_fps": True})).frame_generation == "none"
+
+
+@pytest.mark.parametrize(("saved", "mode"), [(True, "on"), (False, "auto"), ("off", "off")])
+def test_the_old_reduce_to_30_fps_switch_becomes_a_mode(saved, mode):
+    assert AppSettings(**_migrate_preset_dict({"retarget_high_fps": saved})).retarget_high_fps == mode
+
+
+@pytest.mark.parametrize(("saved", "routing"), [({"ltx_auto_split": False}, False), ({"ltx_auto_split": True}, True), ({}, False)])
+def test_a_saved_routing_choice_is_kept_and_presets_without_one_do_not_route(saved, routing):
+    assert AppSettings(**_migrate_preset_dict({"restoration_model": "ltx", **saved})).ltx_auto_split is routing
+
+
+@pytest.mark.parametrize(("saved", "previous"), [({"ltx_previous_models": True}, True), ({}, False)])
+def test_presets_saved_before_the_previous_models_switch_use_the_current_models(saved, previous):
+    assert AppSettings(**_migrate_preset_dict({"restoration_model": "ltx", **saved})).ltx_previous_models is previous

@@ -1,14 +1,15 @@
 import argparse
+import json
 import re
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from factories import cli_args, cli_environment, run_cli, session_config, video_metadata
+from factories import cli_args, cli_environment, run_cli, video_metadata
 from jasna import main
-from jasna.segments import SegmentRange, SegmentRestoration
-from jasna.session_factory import SegmentJob
+from jasna.segments import SegmentRange
 
 pytestmark = pytest.mark.usefixtures("nvidia_vendor")
 
@@ -20,6 +21,7 @@ def _h264_source():
     """A 10-second H.264 input; yields the splice-plan builder."""
     with (
         patch("jasna.media.probe.get_video_meta_data", return_value=H264_SOURCE),
+        patch("jasna.media.probe.restoration_metadata", return_value=H264_SOURCE),
         patch("jasna.media.splice.probe_keyframes", return_value=MagicMock(max_b_frames=0)),
         patch("jasna.media.splice.build_splice_plan") as plan,
     ):
@@ -66,38 +68,28 @@ def test_ltx_accepts_segments(tmp_path):
     assert (config.restoration_model_name, config.ltx_seed) == ("ltx", 3)
 
 
-def test_ltx_auto_split_reaches_pipeline_with_the_split_source_codec(tmp_path):
-    segments = (SegmentRange(1, 2, SegmentRestoration("ltx", 3)),)
-    split = SegmentJob(session_config(codec="h264"), MagicMock(segments=segments, index=MagicMock(max_b_frames=0)))
-    with patch("jasna.session_factory.ltx_auto_split", return_value=split) as auto_split, _ltx_installed():
+def test_ltx_auto_split_runs_the_whole_video_with_fmp4_and_the_options_of_its_small_mosaics(tmp_path):
+    with _ltx_installed():
         pipeline_cls = run_cli(cli_args(
-            tmp_path, "--restoration-model-name", "ltx", "--ltx-seed", "3", "--ltx-auto-split", "12", "--codec", "av1",
-        ))
-
-    assert auto_split.call_args.args[0].ltx_auto_split_percent == 12.0
-    kwargs = pipeline_cls.call_args.kwargs
-    assert (kwargs["config"], kwargs["segments"], kwargs["splice_plan"]) == (split.config, segments, split.splice_plan)
-
-
-def test_ltx_auto_split_without_a_split_runs_the_whole_video(tmp_path):
-    with patch("jasna.session_factory.ltx_auto_split", return_value=None), _ltx_installed():
-        pipeline_cls = run_cli(cli_args(tmp_path, "--restoration-model-name", "ltx", "--ltx-auto-split", "12"))
-
-    assert pipeline_cls.call_args.kwargs["segments"] is None
-    assert pipeline_cls.call_args.kwargs["config"].codec == "hevc"
-
-
-def test_ltx_auto_split_takes_the_options_of_its_basicvsrpp_parts(tmp_path):
-    with patch("jasna.session_factory.ltx_auto_split", return_value=None), _ltx_installed():
-        pipeline_cls = run_cli(cli_args(
-            tmp_path, "--restoration-model-name", "ltx", "--ltx-auto-split", "12",
+            tmp_path, "--restoration-model-name", "ltx", "--ltx-auto-split", "10", "--fmp4",
             "--secondary-restoration", "rtx-super-res", "--denoise", "low", "--no-compile-basicvsrpp",
         ))
 
-    config = pipeline_cls.call_args.kwargs["config"]
+    kwargs = pipeline_cls.call_args.kwargs
+    config = kwargs["config"]
+    assert kwargs["segments"] is None
+    assert (config.ltx_auto_split_percent, config.fmp4, config.codec) == (10.0, True, "hevc")
     assert (config.secondary_restoration, config.denoise_strength, config.compile_basicvsrpp) == (
         "rtx-super-res", "low", False
     )
+
+
+@pytest.mark.parametrize(("args", "percent"), [((), None), (("--ltx-auto-split", "25"), 25.0), (("--ltx-auto-split", "0"), None)])
+def test_ltx_routes_small_mosaics_to_basicvsrpp_only_when_asked(tmp_path, args, percent):
+    with _ltx_installed():
+        pipeline_cls = run_cli(cli_args(tmp_path, "--restoration-model-name", "ltx", *args))
+
+    assert pipeline_cls.call_args.kwargs["config"].ltx_auto_split_percent == percent
 
 
 def test_ltx_passes_rtx_super_res_without_auto_split(tmp_path):
@@ -137,7 +129,23 @@ def test_codec_names_are_case_insensitive(tmp_path):
     assert run_cli(cli_args(tmp_path, "--codec", "AV1")).call_args.kwargs["config"].codec == "av1"
 
 
+def test_none_restores_no_mosaics_and_loads_no_model(tmp_path):
+    source, detector = tmp_path / "in.mp4", tmp_path / "det.onnx"
+    source.touch()
+    detector.touch()
+    with patch("jasna.mosaic.detection_registry.require_detection_model_weights", return_value=detector):
+        pipeline_cls = run_cli([
+            "--input", str(source), "--output", str(tmp_path / "out.mkv"),
+            "--restoration-model-name", "none", "--sharpen", "0.3",
+        ])
+
+    kwargs = pipeline_cls.call_args.kwargs
+    assert (kwargs["config"].restoration_model_name, kwargs["config"].restoration_model_path) == ("none", None)
+    assert (kwargs["session"].restoration_pipeline, kwargs["session"].ltx_files) == (None, None)
+
+
 LTX_NEEDED = "needs --restoration-model-name ltx-basic, ltx, ltx-4step, ltx-8step or ltx-undistilled"
+RESTORATION_MODEL_NEEDED = "needs --restoration-model-name basicvsrpp or an LTX model"
 
 
 @pytest.mark.parametrize(
@@ -146,11 +154,12 @@ LTX_NEEDED = "needs --restoration-model-name ltx-basic, ltx, ltx-4step, ltx-8ste
         (["--segments", "1-2", "--codec", "av1"], (), "with --segments output codec must match input; pass --codec h264"),
         (["--segments", "1-2", "--codec", "hevc"], (), "with --segments output codec must match input; pass --codec h264"),
         (["--segments", "1-2", "--codec=hevc"], (), "with --segments output codec must match input; pass --codec h264"),
-        (["--ltx-auto-split", "12"], (), f"--ltx-auto-split {LTX_NEEDED}"),
-        (["--restoration-model-name", "ltx", "--ltx-auto-split", "12", "--segments", "1-2"], (),
-         "--segments cannot be combined with --ltx-auto-split"),
+        (["--ltx-auto-split", "5"], (), f"--ltx-auto-split {LTX_NEEDED}"),
+        (["--restoration-model-name", "ltx", "--ltx-auto-split", "-1"], (),
+         "--ltx-auto-split must be a percentage from 0 to 100; 0 turns it off"),
         (["--ltx-trial"], (), f"--ltx-trial {LTX_NEEDED}"),
         (["--ltx-fast"], (), LTX_NEEDED),
+        (["--ltx-previous-models"], (), LTX_NEEDED),
         (["--ltx-large-canvas"], (), LTX_NEEDED),
         (["--ltx-overlap", "33"], (), LTX_NEEDED),
         (["--ltx-vae-encoder", "max"], (), LTX_NEEDED),
@@ -159,22 +168,24 @@ LTX_NEEDED = "needs --restoration-model-name ltx-basic, ltx, ltx-4step, ltx-8ste
         (["--ltx-seed", "7"], (), LTX_NEEDED),
         (["--restoration-model-name", "ltx", "--no-compile-basicvsrpp"], (),
          "--compile-basicvsrpp needs --restoration-model-name basicvsrpp or --ltx-auto-split"),
-        (["--restoration-model-name", "ltx-undistilled", "--no-compile-basicvsrpp"], (),
+        (["--restoration-model-name", "ltx-undistilled", "--ltx-auto-split", "0", "--no-compile-basicvsrpp"], (),
          "--compile-basicvsrpp needs --restoration-model-name basicvsrpp or --ltx-auto-split"),
         (["--stream", "--restoration-model-name", "ltx"], (), "--restoration-model-name ltx does not support --stream"),
-        (["--stream", "--retarget-high-fps"], (), "--retarget-high-fps is only supported for offline exports"),
+        (["--stream", "--restoration-model-name", "none"], (), "--restoration-model-name none does not support --stream"),
+        (["--restoration-model-name", "none", "--segments", "1-2"], (), "--segments needs a restoration model"),
+        (["--restoration-model-name", "none", "--ltx-seed", "7"], (), LTX_NEEDED),
+        (["--restoration-model-name", "none"], (), f"--restoration-model-path {RESTORATION_MODEL_NEEDED}"),
+        (["--stream", "--retarget-high-fps", "on"], (), "--retarget-high-fps on is only supported for offline exports"),
         (["--stream", "--fmp4"], (), "--fmp4 is only supported for offline exports"),
         (["--segments", "10-20", "--fmp4"], (), "--fmp4 cannot be combined with --segments"),
         (["--stream", "--frame-generation", "2x"], (), "--frame-generation is only supported for offline exports"),
         (["--segments", "10-20", "--frame-generation", "2x"], (), "--frame-generation cannot be combined with --segments"),
-        (["--restoration-model-name", "ltx", "--ltx-auto-split", "12", "--frame-generation", "2x"], (),
-         "--frame-generation cannot be combined with --ltx-auto-split"),
         (["--frame-generation", "4x"], (), "argument --frame-generation: invalid choice"),
         (["--stream", "--upscale", "span"], (), "--upscale is only supported for offline exports"),
         (["--segments", "10-20", "--upscale", "rtx-super-res"], (), "--upscale cannot be combined with --segments"),
-        (["--restoration-model-name", "ltx", "--ltx-auto-split", "12", "--upscale", "span"], (),
-         "--upscale cannot be combined with --ltx-auto-split"),
-        (["--upscale", "span", "--upscale-height", "720"], (), "argument --upscale-height: invalid choice"),
+        (["--upscale", "span", "--upscale-height", "1081"], (), "Upscale height must be an even number from 480 to 4320"),
+        (["--upscale", "span", "--upscale-height", "478"], (), "Upscale height must be an even number"),
+        (["--upscale", "span", "--upscale-height", "4322"], (), "Upscale height must be an even number"),
         (["--upscale", "span", "--upscale-strength", "1.5"], (), "Upscale strength must be in"),
         (["--codec", "vp9"], (), "argument --codec: invalid choice: 'vp9'"),
         (["--codec", "av1", "--encoder-settings", "profile=main"], (), "for codec av1.*profile"),
@@ -198,6 +209,54 @@ def test_invalid_arguments_are_a_usage_error(tmp_path, capsys, args, missing, er
 
     assert exit_info.value.code == 2
     assert re.search(error, capsys.readouterr().err)
+
+
+def test_any_even_upscale_height_in_range_is_accepted(tmp_path):
+    with _h264_source():
+        config = run_cli(cli_args(tmp_path, "--upscale", "span", "--upscale-height", "1200")).call_args.kwargs["config"]
+
+    assert config.upscale_height == 1200
+
+
+def test_video_to_stdout_skips_the_gpu_encoder(tmp_path):
+    kwargs = run_cli(cli_args(tmp_path, "--output", "-")).call_args.kwargs
+
+    assert (kwargs["output_video"], kwargs["config"].encoder_vendor) == (Path("-"), "cpu")
+
+
+@pytest.mark.parametrize(
+    ("option", "args"),
+    [
+        ("--segments", ["--segments", "1-2"]),
+        ("--stream", ["--stream"]),
+        ("--fmp4", ["--fmp4"]),
+        ("--codec", ["--codec", "h264"]),
+        ("--video-encoder", ["--video-encoder", "cpu"]),
+        ("--cq", ["--cq", "20"]),
+        ("--encoder-settings", ["--encoder-settings", "bf=2"]),
+        ("--post-export-video-command", ["--post-export-video-command", "echo {output}"]),
+    ],
+)
+def test_video_to_stdout_refuses_options_that_need_a_file(tmp_path, capsys, option, args):
+    with pytest.raises(SystemExit) as exit_info:
+        run_cli(cli_args(tmp_path, "--output", "-", *args))
+
+    assert exit_info.value.code == 2
+    assert f"{option} needs a video file" in capsys.readouterr().err
+
+
+def test_video_to_stdout_needs_a_pipe_not_a_terminal(tmp_path, capsys):
+    with patch("sys.stdout.isatty", return_value=True), pytest.raises(SystemExit):
+        run_cli(cli_args(tmp_path, "--output", "-"))
+
+    assert "pipe it" in capsys.readouterr().err
+
+
+def test_video_to_stdout_needs_one_video_file(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        run_cli(cli_args(tmp_path, "--input", str(tmp_path), "--output", "-"))
+
+    assert "--input must be a video file" in capsys.readouterr().err
 
 
 def test_usage_error_is_one_short_message(tmp_path, capsys):
@@ -227,8 +286,8 @@ def test_ltx_on_an_old_linux_kernel_is_a_usage_error(tmp_path, capsys, model):
     [
         (["--restoration-model-name", "ltx-undistilled", "--denoise", "low"], (),
          "--restoration-model-name ltx-undistilled supports --denoise only with --ltx-auto-split"),
-        (["--restoration-model-name", "ltx", "--secondary-restoration", "unet-4x"], (),
-         "--restoration-model-name ltx supports --secondary-restoration unet-4x only with --ltx-auto-split"),
+        (["--restoration-model-name", "ltx", "--ltx-auto-split", "10", "--secondary-restoration", "unet-4x"], (),
+         "--restoration-model-name ltx does not support --secondary-restoration unet-4x"),
         ([], ("--input",), "input not found"),
     ],
 )
@@ -348,6 +407,14 @@ def test_cli_continues_on_amd_with_the_amf_runtime(capsys):
     assert "AMF" not in capsys.readouterr().out
 
 
+def test_dlss5_outside_windows_is_a_usage_error(tmp_path, capsys):
+    with patch.object(main.sys, "platform", "linux"), pytest.raises(SystemExit) as exit_info:
+        run_cli(cli_args(tmp_path, "--upscale", "dlss5"))
+
+    assert exit_info.value.code == 2
+    assert "jasna: error: DLSS 5 upscaling runs on Windows only" in capsys.readouterr().err
+
+
 def test_frame_generation_on_an_older_gpu_is_a_usage_error(tmp_path, capsys):
     with (
         patch("jasna.accelerator.supports_frame_generation", return_value=False),
@@ -357,3 +424,56 @@ def test_frame_generation_on_an_older_gpu_is_a_usage_error(tmp_path, capsys):
 
     assert exit_info.value.code == 2
     assert "Frame generation needs an NVIDIA RTX 40-series or newer GPU" in capsys.readouterr().err
+
+
+def _scan_args(tmp_path, *extra):
+    source, detector = tmp_path / "in.mp4", tmp_path / "det.onnx"
+    source.touch()
+    detector.touch()
+    return ["--input", str(source), "--detection-model-path", str(detector), *extra]
+
+
+def test_scan_output_writes_the_scan_and_restores_nothing(tmp_path):
+    from jasna.mosaic_scan import MosaicSamples
+
+    samples = MosaicSamples(times=(0.0, 1.0, 2.0), scores=(0.1, 0.9, 0.1), sizes=(0.0, 0.25, 0.0), stride=1.0)
+    with (
+        _h264_source(),
+        patch("jasna.mosaic.detection_registry.build_detection_model"),
+        patch("jasna.mosaic_scan.scan_mosaic_sizes", return_value=samples),
+    ):
+        pipeline_cls = run_cli(_scan_args(tmp_path, "--scan-output", str(tmp_path / "scan.json"),
+                                          "--detection-score-threshold", "0.5"))
+
+    report = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert pipeline_cls.call_count == 0
+    assert (report["width"], report["detection_score_threshold"]) == (H264_SOURCE.video_width, 0.5)
+    assert report["ranges"] == [{"start": 0.5, "end": 2.5, "max_size": 0.25}]
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (["--output", "out.mkv"], "--scan-output only scans and writes no video; leave out --output"),
+        (["--restoration-model-name", "ltx"], "--restoration-model-name does not work with --scan-output"),
+        (["--segments", "1-2"], "--segments does not work with --scan-output"),
+        (["--stream"], "--stream does not work with --scan-output"),
+        (["--codec", "h264"], "--codec does not work with --scan-output"),
+        (["--upscale", "span"], "--upscale does not work with --scan-output"),
+    ],
+)
+def test_scan_output_refuses_restoration_options(tmp_path, capsys, args, error):
+    with pytest.raises(SystemExit) as exit_info:
+        run_cli(_scan_args(tmp_path, "--scan-output", str(tmp_path / "scan.json"), *args))
+
+    assert exit_info.value.code == 2
+    assert error in capsys.readouterr().err
+
+
+def test_scan_output_needs_a_video_not_an_image(tmp_path, capsys):
+    image = tmp_path / "in.png"
+    image.touch()
+    with pytest.raises(SystemExit):
+        run_cli(["--input", str(image), "--scan-output", str(tmp_path / "scan.json")])
+
+    assert "--input must be a video or a folder" in capsys.readouterr().err

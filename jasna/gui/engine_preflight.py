@@ -71,14 +71,15 @@ def run_engine_preflight(settings: AppSettings) -> EnginePreflightResult:
 
     det_name = coerce_detection_model_name(str(settings.detection_model))
     for key, matches in (("rfdetr", is_rfdetr_model), ("yolo", is_yolo_model)):
-        if matches(det_name):
+        if settings.restoration_model != "none" and matches(det_name):
             det_engine = detection_engine_path(
                 det_name, _detection_weights_path(settings), default_detection_batch_size(device), fp16=fp16, gpu=gpu
             )
             reqs.append(EngineRequirement(key=key, paths=(det_engine,), exists=_engine_on_disk(det_engine, gpu)))
 
     standard_model = settings.restoration_model == "basicvsrpp"
-    if standard_model and bool(settings.compile_basicvsrpp):
+    routed = settings.restoration_model == "ltx" and settings.ltx_auto_split
+    if (standard_model or routed) and bool(settings.compile_basicvsrpp):
         sub_paths = get_basicvsrpp_sub_engine_paths(str(default_restoration_model_path("basicvsrpp")), fp16, gpu)
         all_engine_paths = tuple(Path(p) for p in sub_paths.values())
         reqs.append(

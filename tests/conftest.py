@@ -1,10 +1,12 @@
 """Load NVIDIA TensorRT DLLs first when the active environment provides them."""
 import gc
 import hashlib
+import os
 import sys
 import time
 from importlib.util import find_spec
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -64,6 +66,14 @@ def _open_tcl_standard_channels_on_nul() -> None:
     finally:
         for kind, handle in zip(standard_handles, previous):
             kernel32.SetStdHandle(kind, handle)
+
+
+@pytest.fixture(autouse=True)
+def restored_environment():
+    """Undo what a test's real entry point writes to os.environ: a CUDA_VISIBLE_DEVICES left by
+    ``--device`` or the GUI's GPU choice hides the GPU from later tests' subprocesses."""
+    with patch.dict(os.environ):
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -176,7 +186,7 @@ def make_jasna_app(monkeypatch, tmp_path, user_config_dir):
     monkeypatch.setattr(system_checks, "warm_up_cuda", lambda: (AcceleratorVendor.NVIDIA, True, True))
     # The real reading runs nvidia-smi: its thread would outlive the window, and a garbage
     # collection on it then waits forever for the closed window to free a Tk image.
-    idle = system_stats.SystemStats(gpu_util=0, vram_util=0, ram_util=0, cpu_util=0)
+    idle = system_stats.SystemStats(gpu_util=0, vram_util=0, ram_util=0, cpu_util=0, nvidia_gpus=())
     monkeypatch.setattr(system_stats, "read_system_stats", lambda: idle)
     monkeypatch.setattr(update_check, "fetch_latest_release", lambda: None)
     monkeypatch.setattr(system_requirements, "install_on_hard_disk", lambda: False)
@@ -229,13 +239,19 @@ def gui_language(user_config_dir):
 
 @pytest.fixture
 def settle_activation(monkeypatch):
-    """Return ``settle(window)``: finish every activation worker thread, then run what the
-    workers posted to ``window``'s main-thread queue, until no worker is left."""
-    from jasna.gui import activation_worker
+    """Return ``settle(window)``: finish every activation and update worker thread, then run what
+    the workers posted to ``window``'s main-thread queue, until no worker is left."""
+    from jasna.gui import activation_worker, download_worker, update_worker
 
     threads = []
     start = activation_worker.run_in_background
-    monkeypatch.setattr(activation_worker, "run_in_background", lambda *args: threads.append(start(*args)) or threads[-1])
+
+    def tracked(*args, **kwargs):
+        threads.append(start(*args, **kwargs))
+        return threads[-1]
+
+    for module in (activation_worker, download_worker, update_worker):
+        monkeypatch.setattr(module, "run_in_background", tracked)
 
     def settle(window) -> None:
         while threads:
@@ -325,9 +341,9 @@ def no_gpu_cleanup(monkeypatch):
 
 
 @pytest.fixture
-def fake_job_pipelines(monkeypatch, tmp_path, no_gpu_cleanup):
+def fake_job_pipelines(monkeypatch, tmp_path, no_gpu_cleanup, user_config_dir):
     """Run the real GUI ``Processor`` without models, in ``tmp_path`` (which holds the default
-    detection weights). Video jobs run a ``factories.FakeJobPipeline``; set ``restore`` on the
+    detection weights and the job history). Video jobs run a ``factories.FakeJobPipeline``; set ``restore`` on the
     returned ``FakeJobPipelines`` to act inside each run. Image jobs write the input image back."""
     from unittest.mock import MagicMock
 

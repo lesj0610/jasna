@@ -13,7 +13,7 @@ from typing import Protocol
 import torch
 
 from jasna.ltx.inference import Cancelled
-from jasna.session_config import DecodeBackendName
+from jasna.session_config import DecodeBackendName, DeinterlaceName
 
 FrameBatches = Iterator[tuple[torch.Tensor, list[int]]]
 
@@ -36,7 +36,7 @@ class FrameWriter(Protocol):
 
 @dataclass(frozen=True)
 class LtxSegment:
-    """The frames with ``start_pts <= pts < end_pts``; window ``i`` draws noise from ``seed + i``."""
+    """The frames with ``start_pts <= pts < end_pts``; every window draws noise from ``seed``."""
 
     start_pts: int
     end_pts: int
@@ -81,6 +81,7 @@ def video_frames(
     device: torch.device,
     frame_stride: int,
     decode_backend: DecodeBackendName,
+    deinterlace: DeinterlaceName,
     seek_ts: float | None,
     end_pts: int | None,
 ) -> FrameSource:
@@ -90,7 +91,13 @@ def video_frames(
 
     def frames() -> FrameBatches:
         with VideoReader(
-            str(path), batch_size, device, metadata, frame_stride=frame_stride, decode_backend=decode_backend
+            str(path),
+            batch_size,
+            device,
+            metadata,
+            frame_stride=frame_stride,
+            decode_backend=decode_backend,
+            deinterlace=deinterlace,
         ) as reader:
             for batch, pts in reader.frames(seek_ts):
                 if end_pts is None:

@@ -4,6 +4,7 @@ import itertools
 import json
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields, asdict
 from enum import Enum
 from pathlib import Path
@@ -11,6 +12,8 @@ from pathlib import Path
 from jasna.user_settings import read_settings, update_settings
 from jasna.segments import SegmentRange
 from jasna.session_config import (
+    DEFAULT_DEINTERLACE,
+    DEFAULT_RETARGET_HIGH_FPS,
     DEFAULT_CODEC,
     DEFAULT_DETECTION_MODEL_NAME,
     DEFAULT_MAX_CLIP_SIZE,
@@ -66,6 +69,7 @@ class JobProcessingSnapshot:
     detection_model: str | None
     detection_score_threshold: float | None
     vr_projection: str | None
+    preset: str | None
 
 
 @dataclass
@@ -84,12 +88,46 @@ class JobItem:
     detection_model: str | None = None
     detection_score_threshold: float | None = None
     vr_projection: str | None = None
+    preset: str | None = None  # None: the job follows the settings panel
+    active_seconds: float = 0.0
+    started_at: float | None = None  # wall-clock time of the first run since the job was queued
+    _running_since: float | None = field(default=None, repr=False, compare=False)
     _state_lock: threading.Lock = field(
         default_factory=threading.Lock,
         repr=False,
         compare=False,
     )
     
+    def restart_timing(self, now: float) -> None:
+        """Forgets the time of the saved progress that was just replaced."""
+        with self._state_lock:
+            self.active_seconds = 0.0
+            if self._running_since is not None:
+                self._running_since = now
+
+    def end_processing(self, status: JobStatus, now: float) -> None:
+        """The run ended with ``status``: PENDING (stopped) pauses the clock, any other status finishes the job
+        with ``elapsed_seconds``, its processing time over every run without the stopped stretches."""
+        with self._state_lock:
+            if self._running_since is not None:
+                self.active_seconds += now - self._running_since
+                self._running_since = None
+            self.status = status
+            if status is not JobStatus.PENDING:
+                self.elapsed_seconds = self.active_seconds
+
+    def reset_for_run(self) -> None:
+        """Pending again with no result, progress or time of an earlier run; the job's own options stay."""
+        with self._state_lock:
+            self.error_message = ""
+            self.output_path = None
+            self.status = JobStatus.PENDING
+            self.progress = 0.0
+            self.elapsed_seconds = None
+            self.active_seconds = 0.0
+            self.started_at = None
+            self._running_since = None
+
     @property
     def filename(self) -> str:
         return self.path.name
@@ -122,26 +160,40 @@ class JobItem:
             self.vr_projection = str(vr_projection)
             return True
 
-    def begin_processing(self) -> JobProcessingSnapshot | None:
+    def try_set_preset(self, preset: str | None) -> bool:
+        """Pin the job to ``preset`` (None: follow the settings panel); a running job keeps its own."""
+        with self._state_lock:
+            if self.status is JobStatus.PROCESSING:
+                return False
+            self.preset = preset
+            return True
+
+    def begin_processing(self, now: float) -> JobProcessingSnapshot | None:
+        """Start a run and its clock; None when the job is not pending."""
         with self._state_lock:
             if self.status is not JobStatus.PENDING:
                 return None
             self.status = JobStatus.PROCESSING
+            self._running_since = now
+            if self.started_at is None:
+                self.started_at = now
             return JobProcessingSnapshot(
                 segments=self.segments,
                 detection_model=self.detection_model,
                 detection_score_threshold=self.detection_score_threshold,
                 vr_projection=self.vr_projection,
+                preset=self.preset,
             )
 
 
 @dataclass
 class AppSettings:
     # Restoration model
-    restoration_model: str = "basicvsrpp"  # basicvsrpp, ltx
+    restoration_model: str = "basicvsrpp"  # basicvsrpp, ltx, none
     ltx_model: str = LTX_DEFAULT_MODEL  # distilled1, distilled2, distilled4, distilled, undistilled
     ltx_seed: int = LTX_DEFAULT_SEED
     ltx_fast: bool = False
+    ltx_previous_models: bool = False
     ltx_large_canvas: bool = False
     ltx_overlap: int = LTX_DEFAULT_OVERLAP
     ltx_trial: bool = False
@@ -157,6 +209,7 @@ class AppSettings:
     vr_projection: str = "auto"
     fp16_mode: bool = True
     decode_backend: str = "auto"  # auto, vali, pyav-hw, pyav-sw
+    deinterlace: str = DEFAULT_DEINTERLACE
     
     # Denoising
     denoise_strength: str = "none"  # none, low, medium, high
@@ -202,11 +255,12 @@ class AppSettings:
 
     # Encoding
     codec: str = DEFAULT_CODEC
+    video_encoder: str = "gpu"  # gpu, cpu
     encoder_cq: int | None = None
     encoder_custom_args: str = ""
     sharpen_strength: float = 0.0
     lut_path: str = ""
-    retarget_high_fps: bool = False
+    retarget_high_fps: str = DEFAULT_RETARGET_HIGH_FPS  # auto, on, off
     frame_generation: str = "none"  # none, 2x
     fmp4: bool = False
 
@@ -234,6 +288,8 @@ _LEGACY_CODEC_SPELLINGS = {
     "avc": "h264",
     "av1": "av1",
     "av01": "av1",
+    "ffv1": "ffv1",
+    "prores": "prores",
 }
 
 
@@ -273,9 +329,25 @@ def _migrate_preset_dict(preset_dict: dict) -> dict:
             )
     if "codec" in migrated:
         migrated["codec"] = _normalize_preset_codec(migrated["codec"])
+    if isinstance(migrated.get("retarget_high_fps"), bool):
+        # Off was the old default, so it becomes auto: LTX now halves 60 FPS unless set to off.
+        migrated["retarget_high_fps"] = "on" if migrated["retarget_high_fps"] else DEFAULT_RETARGET_HIGH_FPS
     if preset_dict.get("ltx_less_overlap") is False and "ltx_overlap" not in migrated:
         migrated["ltx_overlap"] = _OLD_FULL_LTX_OVERLAP
     return migrated
+
+
+def job_settings(
+    run_settings: AppSettings,
+    preset: str | None,
+    saved_preset: Callable[[str], AppSettings | None],
+) -> tuple[str | None, AppSettings]:
+    """The preset a queued job runs with and its settings: the last saved values of the preset the
+    job is pinned to, else (not pinned, or that preset is gone) the settings panel's at Start."""
+    saved = None if preset is None else saved_preset(preset)
+    if saved is None:
+        return None, run_settings
+    return preset, saved
 
 
 class PresetManager:

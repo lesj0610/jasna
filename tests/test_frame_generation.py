@@ -2,7 +2,7 @@ import importlib.util
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -51,6 +51,14 @@ def test_variable_frame_intervals_keep_their_midpoints():
     assert [pts for _, pts in writer.written] == [0, 1, 2, 4, 6, 10, 14, 18]
 
 
+def test_a_swapped_source_pts_pair_still_gives_even_steps_and_frames_in_order():
+    writer, _ = _write([0, 6, 3, 9, 12])
+
+    assert _values(writer) == [
+        (0, 0), (5, 3), (10, 6), (15, 9), (20, 12), (25, 15), (30, 18), (35, 21), (40, 24), (40, 27)
+    ]
+
+
 def test_one_frame_is_written_once():
     writer, generate = _write([5])
 
@@ -61,8 +69,8 @@ def test_one_frame_is_written_once():
 def test_a_stopped_job_closes_without_the_held_frame():
     writer, generate = RecordingWriter(), FakeFrameGeneration(_generate_mean)
     frame_generation = FrameGenerationWriter(writer, generate)
-    frame_generation.write(_frame(0), 0)
-    frame_generation.write(_frame(10), 1)
+    for value, pts in zip(range(0, 60, 10), range(6)):
+        frame_generation.write(_frame(value), pts)
     frame_generation.close()
 
     assert _values(writer) == [(0, 0), (5, 1)]
@@ -84,17 +92,6 @@ def test_the_bitrate_cap_doubles_with_frame_generation():
 def test_smart_rendering_is_refused_with_frame_generation():
     with pytest.raises(SmartRenderCompatibilityError, match="frame generation"):
         splice_source(session_config(frame_generation="2x"), Path("in.mp4"), Path("out.mp4"))
-
-
-def test_ltx_auto_split_restores_the_whole_video_with_frame_generation(caplog):
-    from jasna.session_factory import _auto_split_job
-
-    config = session_config(restoration_model_name="ltx", ltx_auto_split_percent=12.0, frame_generation="2x")
-    scan = MagicMock()
-
-    assert _auto_split_job(config, Path("in.mp4"), Path("out.mp4"), scan) is None
-    scan.assert_not_called()
-    assert "frame generation" in caplog.text and "whole video with LTX" in caplog.text
 
 
 @pytest.mark.parametrize(("vendor", "capability", "supported"), [

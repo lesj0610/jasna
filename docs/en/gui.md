@@ -40,6 +40,11 @@ models slowly, and it warns you at startup.
 - Closing the window while a video is processing asks first: **Minimize** keeps
   it running, **Stop and quit** ends it.
 - **Clear done** removes finished items. **Clear** removes everything.
+- **History** lists the last 500 finished, failed or skipped videos, newest first,
+  with start and end time, processing time (pauses not counted), preset and the
+  error, if any. **Open folder**, **Open log** (only when the video wrote a log) and
+  **Queue again** work from there. Clearing the queue keeps the history; **Clear
+  history** empties it.
 - Jasna keeps the queue when you close it or restart the PC. Next time it comes back
   without finished items, with each video's ranges and settings. Paused LTX or range
   jobs continue where they stopped. Files that were moved or deleted are left out.
@@ -71,6 +76,12 @@ The bar at the top of the settings saves all settings under one name. Make one
 preset for each type of video, for example "1080p fast" and "4K best quality",
 and switch with one click. Jasna remembers the last preset after a restart.
 
+Each video in the queue has its own preset menu. **Current settings** (the
+default) uses the settings panel. Pick a preset and that video uses the preset
+as last saved, whatever the panel shows, for example one video with LTX and the
+next with BasicVSR++. Right-click a video to set a preset for all pending
+videos. Output folder and name stay the same for the whole queue.
+
 ## Per-video settings
 
 The detection model and detection threshold you set in the [Segment Editor](segments.md)
@@ -84,7 +95,7 @@ adds a new frame between every two. Audio and length stay the same.
 
 - It needs an NVIDIA RTX 40-series or newer GPU. On other GPUs it is greyed out.
 - The whole video is restored: it doesn't work with ranges from the Segment
-  Editor, and **LTX only for big mosaics** is skipped.
+  Editor.
 
 ## Video Player
 
@@ -137,10 +148,24 @@ fail, install the driver and AMF from [Quick start](../../README.md#quick-start)
   tray icon to open it again; on Windows, right-click it to quit. On Linux it
   needs a tray that shows app icons (KDE, Ubuntu); **Close to tray** is
   Windows only.
-- **Updates**: about once a day Jasna checks for a new version. When one is
-  out, a small **New version** notice shows at the right end of the header;
-  click it to open the download page. The check sends no personal data. To turn it
-  off, click the gear in the header and turn off **Check for updates**.
+- **GPU**: on a PC with two or more NVIDIA cards, click the gear in the header,
+  pick the card under **GPU** and restart Jasna. **Automatic** lets the system
+  choose, usually the fastest card. DLSS 5 and Topaz Video may still use the
+  first card.
+
+## Updates
+
+About once a day Jasna checks for a new version. When one is out, **New
+version** shows at the right end of the header. Click it and choose **Update
+now**: Jasna downloads the update, closes and starts again.
+
+- This works only from the version just before the new one. Otherwise
+  **Release notes** opens the page to download the full release.
+- If Jasna stays open (for example a video is still processing), the update
+  installs the next time you close Jasna.
+- From the command line: `jasna --update` ([CLI](cli.md)).
+- The check sends no personal data. To turn it off, click the gear in the
+  header and turn off **Check for updates**.
 
 ## Activate supporter models
 

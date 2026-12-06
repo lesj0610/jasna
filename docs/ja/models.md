@@ -54,11 +54,11 @@ jasna --input input.mp4 --output output.mkv --restoration-model-name ltx
   [プロジェクトを支援する](../../README.ja.md#プロジェクトを支援する)を参照）。ない場合、アプリでは
   代わりに**お試しモード**を選べます（下記参照）。CLI はエラーで止まります。
 - **GPU**: NVIDIA RTX 30、40、50 シリーズ。RTX 20 シリーズも動くはずですが、
-  検証したのは RTX 2080 Ti だけです。GTX 16 シリーズは未検証です。AMD Radeon
+  検証したのは RTX 2080 Ti だけです。GTX 16 シリーズも動きますが、とても遅いです。AMD Radeon
   RX 7000/9000 と Radeon AI PRO R9700 は Linux で動作し、Windows の AMD は
   **ベータ版**です。AMD 内蔵 GPU は未検証です。
   [AMD GPU の表](../../README.ja.md#必要なもの)をご覧ください。
-- **VRAM**: 最低 8 GB。VRAM が多いほど速くなります。少ないカードではモデルの
+- **VRAM**: 最低 6 GB。VRAM が多いほど速くなります。少ないカードではモデルの
   一部をシステム RAM に置きます。
 - **システム RAM**: 最低 16 GB（LTX は約 10 GB 使います）。
 - **Linux**: カーネル 5.8 以降（`uname -r` で確認できます）。一部の NAS など、
@@ -70,7 +70,7 @@ jasna --input input.mp4 --output output.mkv --restoration-model-name ltx
   | --- | ---: |
   | 標準画質（デフォルト） | 約 15 GB |
   | 高速モード | 約 9 GB |
-  | 基本画質・良好画質・高画質・最高画質（追加） | それぞれさらに約 13 GB |
+  | 基本画質・良好画質・高画質・最高画質・以前のモデル（追加） | それぞれさらに約 13 GB |
 
   Hugging Face に接続できない場合（中国など）は、自動で hf-mirror.com を
   使います。ダウンロードが止まったら、もう一度始めると続きから再開します。
@@ -79,7 +79,7 @@ jasna --input input.mp4 --output output.mkv --restoration-model-name ltx
 
 LTX はストリーミングでは使えません。LTX では
 ノイズ除去はオフになり、二次復元は RTX Super Res だけが使えます。**大きなモザイクだけ LTX**
-（`--ltx-auto-split`）では、BasicVSR++ で復元する小さなモザイクにすべての二次復元とノイズ除去が使われます。
+（`--ltx-auto-split`）では、BasicVSR++ で復元する小さなモザイクにノイズ除去が使われます。
 
 ESET をお使いの場合: LTX が起動せず、メッセージに `ebehmonl.dll` または
 `ebehmoni.dll` が出るときは、ESET のディープビヘイビアインスペクション
@@ -101,20 +101,21 @@ Jasna を更新した場合は、最初からやり直す前に確認します�
 ### LTX を手動でダウンロードする
 
 Jasna でのダウンロードが何度も失敗する場合は、ブラウザで
-[huggingface.co/Kruk2/ltx-restore](https://huggingface.co/Kruk2/ltx-restore/tree/0.12.1)
-（または [hf-mirror.com](https://hf-mirror.com/Kruk2/ltx-restore/tree/0.12.1)）から
+[huggingface.co/Kruk2/ltx-restore](https://huggingface.co/Kruk2/ltx-restore/tree/0.13.0)
+（または [hf-mirror.com](https://hf-mirror.com/Kruk2/ltx-restore/tree/0.13.0)）から
 ファイルを取得してください。必要なのは選んだモデルのファイルと、その VAE ファイルです（基本画質は 4 ファイル、
 それ以外は 3 ファイル）。
-Jasna 0.11.3 以前では `main` ブランチを使ってください。
+Jasna 0.12 では `0.12.1` ブランチ、0.11.3 以前では `main` ブランチを使ってください。
 
 | 選んだモデル | ファイル |
 | --- | --- |
 | 基本画質 | `ltx-restore-alpha1-distill1-int8.safetensors.enc` |
 | 基本画質 + 高速モード | `ltx-restore-alpha1-distill1-nvfp4.safetensors.enc` |
-| 標準画質 | `ltx-restore-alpha1-distill2-int8.safetensors.enc` |
-| 標準画質 + 高速モード | `ltx-restore-alpha1-distill2-nvfp4.safetensors.enc` |
-| 良好画質 | `ltx-restore-alpha1-distill4-int8.safetensors.enc` |
-| 良好画質 + 高速モード | `ltx-restore-alpha1-distill4-nvfp4.safetensors.enc` |
+| 標準画質 | `ltx-restore-alpha2-distill2-int8.safetensors.enc` |
+| 標準画質 + 高速モード | `ltx-restore-alpha2-distill2-nvfp4.safetensors.enc` |
+| 良好画質 | `ltx-restore-alpha2-distill4-int8.safetensors.enc` |
+| 良好画質 + 高速モード | `ltx-restore-alpha2-distill4-nvfp4.safetensors.enc` |
+| 標準画質・良好画質 + 以前の LTX モデルを使う | 上の名前の `alpha2` を `alpha1` にしたもの |
 | 高画質 | `ltx-restore-alpha1-distill8-int8.safetensors.enc` |
 | 高画質 + 高速モード | `ltx-restore-alpha1-distill8-nvfp4.safetensors.enc` |
 | 最高画質 | `ltx-restore-alpha1-int8.safetensors.enc` |
@@ -138,8 +139,11 @@ LTX のジョブをもう一度始めると、ダウンロードの確認は出�
   通常は不要です。RTX 5090 では、標準画質は動画の長さの約 1〜2 倍の時間がかかります。
   基本画質と最高画質は**詳細**表示で選べます。
   CLI: `--restoration-model-name ltx-basic`（基本）、`ltx`（標準）、`ltx-4step`（良好）、`ltx-8step`（高画質）、`ltx-undistilled`（最高）。
-- **高速モード**（RTX 50 シリーズのみ）: 約 1.4 倍速く、ディテールはわずかに
+- **高速モード**（RTX 50 シリーズのみ）: LTX のステップが約 1.4 倍速く（動画全体では約 10 % 速く）、ディテールはわずかに
   減り、ダウンロードも小さくなります。CLI: `--ltx-fast`。
+- **以前の LTX モデルを使う**（**詳細**表示）: 標準画質と良好画質で Jasna 0.12 のモデルを使います。
+  以前の仕上がりが好みならオンにしてください。開始時に Jasna がダウンロードします。
+  CLI: `--ltx-previous-models`。
 - **大きなモザイクをより鮮明に**: 大きなモザイク（クローズアップ、4K）を
   より精細にします。ほとんどの動画に大きなモザイクがあるため、動画全体で最大約 3 倍時間がかかります。空き VRAM が約 9 GB
   必要で、12 GB のカードでも使えます（区間エディターの区間では 16 GB のカード）。足りない場合は通常
@@ -152,9 +156,10 @@ LTX のジョブをもう一度始めると、ダウンロードの確認は出�
 - **お試しモード**: モデルやライセンスなしで LTX を実際の速度で動かし、
   お使いの PC での速さを確認できます。動画は復元**されません**。
   CLI: `--ltx-trial`。
-- **大きなモザイクだけ LTX**: 大きなモザイクは LTX、それ以外は高速な
-  BasicVSR++ で復元します。長い動画では時間を大きく節約できます。
-  [動画の一部だけを復元する](segments.md#cli---ltx-auto-split)を参照してください。
+- **大きなモザイクだけ LTX**: 大きなモザイクは LTX、小さなものは高速な
+  BasicVSR++ で復元します。最も大きいときの最も長い辺が動画の高さのこの割合以上なら
+  大きいとみなします。10% から始めるのがおすすめです。小さなモザイクが多い動画で
+  時間を節約できます。CLI: `--ltx-auto-split 10`。
 - **LTX エンコーダー**と **LTX デコーダー**（**エキスパート**表示）: **自動**のままにしてください。
   **マックス**は速くなりますが、少しやわらかい仕上がりです。基本画質がやわらかすぎる場合は、
   両方を**フル**にします。別の選択肢は、開始を押したときにダウンロードされます。
@@ -166,19 +171,18 @@ BasicVSR++ を使います。
 
 ### 所要時間
 
-**モザイクが常に映っている 1080p 動画 1 分**あたりのおおよその時間
-（デフォルトの標準画質モデル）です。モザイクのないシーンはずっと速く終わります。
-良好画質は約 1.5 倍、高画質は約 2.5 倍、最高画質は約 5 倍遅くなります。
-**大きなモザイクをより鮮明に**をオンにすると、大きなモザイクは約 2.5 倍の時間がかかります。
+**一般的な 1080p 動画 1 時間**（10 分のうち約 6 分にモザイクがある）あたりの時間です。
+モデルはデフォルトの標準画質です。
 
-| GPU | 時間 | 高速モード |
-| --- | ---: | ---: |
-| RTX 5090 | 約 1 分 | 1 分未満 |
-| RTX 4090 | 約 1.5 分 | 使えません |
-| RTX 5080 | 約 2 分 | 約 1.5 分 |
-| RTX 3090 | 約 3 分 | 使えません |
-| RTX 2080 Ti | 約 10 分 | 使えません |
+| GPU | デフォルト | 大きなモザイクをより鮮明に | 高速モード |
+| --- | ---: | ---: | ---: |
+| RTX 5090 | 約 40 分 | 約 50 分 | 約 35 分 |
+| RTX 5080 | 約 1 時間 5 分 | 約 1 時間 25 分 | 約 55 分 |
+| RTX 4080 | 約 1 時間 15 分 | 約 1 時間 40 分 | 使えません |
+| RTX 3090 | 約 1 時間 45 分 | 約 2 時間 15 分 | 使えません |
 
+- モザイクが頻繁に出たり消えたりする動画は長くかかります。良好画質は約 1.5 倍、高画質は約 2.5 倍、
+  最高画質は約 5 倍遅くなります。RTX 4090 は RTX 5090 の約 1.5 倍、RTX 2080 Ti は約 10 倍の時間がかかります。
 - 初回の LTX は、Jasna がお使いの GPU 向けに準備するため時間がかかります。
 - 進行状況は 4 つのステップで表示されます。最初のステップが終わると、残り時間が正確になります。
 - 他のアプリが GPU を使うと LTX は遅くなります。ゲームやブラウザーを閉じて
@@ -186,6 +190,19 @@ BasicVSR++ を使います。
 - **Windows**: Windhawk が Jasna 内で動いていると、LTX は「アクセスが拒否
   されました」で失敗します。Windhawk を終了するか、`jasna.exe` を除外
   プロセスに追加してください。起動時に Jasna が警告します。
+
+### 復元モデルなし
+
+動画全体だけを良くしたいとき（フレーム生成、アップスケール、カラー LUT、シャープネス）は、
+**モデル**タブで**なし**を選びます。Jasna はモザイクを探さず、復元もしないので、
+復元モデルを読み込みません。
+
+```bash
+jasna --input input.mp4 --output output.mkv --restoration-model-name none --frame-generation 2x
+```
+
+インターレース動画のインターレース解除と 60 → 30 FPS も含まれます。これらのどれか 1 つをオンにしてください。何もオンでないと「Nothing to do」で止まります。
+区間とストリーミングには復元モデルが必要です。
 
 ## 二次復元
 

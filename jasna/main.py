@@ -10,10 +10,18 @@ from typing import TYPE_CHECKING, get_args
 
 from jasna.cli_activation import run_activation_options
 from jasna.cli_downloads import ensure_dlss5_runtime, ensure_ltx_model
-from jasna.cli_parser import BASICVSRPP_ONLY_ARG_DESTS, CLI_RESTORATION_MODELS, LTX_ONLY_ARG_DESTS, build_parser
+from jasna.cli_parser import (
+    BASICVSRPP_ONLY_ARG_DESTS,
+    CLI_RESTORATION_MODELS,
+    LTX_ONLY_ARG_DESTS,
+    RESTORATION_ONLY_ARG_DESTS,
+    build_parser,
+)
 from jasna.engine_paths import default_restoration_model_path
 from jasna.license_api import LicenseCheckStopped
+from jasna.media.frame_rate import retarget_requested
 from jasna.media.probe import UnsupportedVideoError
+from jasna.media.y4m import STDOUT_OUTPUT, VideoPipeClosedError, video_stdout
 from jasna.os_utils import check_amd_amf_runtime, confirm_in_terminal, escape_unencodable_output
 from jasna.system_requirements import (
     AMD_DRIVER_URL,
@@ -62,11 +70,12 @@ def _session_config_from_args(
     args: argparse.Namespace,
     *,
     codec: str,
+    encoder_vendor: str,
     encoder_settings: dict[str, object],
     detection_model_name: str,
     detection_model_path: Path,
     detection_score_threshold: float,
-    restoration_model_path: Path,
+    restoration_model_path: Path | None,
     lut_path: str | None,
 ) -> SessionConfig:
     from jasna.ltx.windows import window_hop
@@ -88,10 +97,11 @@ def _session_config_from_args(
         ltx_seed=int(args.ltx_seed),
         ltx_fast=bool(args.ltx_fast),
         ltx_model=CLI_RESTORATION_MODELS[args.restoration_model_name][1],
+        ltx_previous_models=bool(args.ltx_previous_models),
         ltx_vae_encoder=str(args.ltx_vae_encoder),
         ltx_vae_decoder=str(args.ltx_vae_decoder),
         ltx_trial=bool(args.ltx_trial),
-        ltx_auto_split_percent=args.ltx_auto_split,
+        ltx_auto_split_percent=args.ltx_auto_split or None,
         compile_basicvsrpp=bool(args.compile_basicvsrpp),
         max_clip_size=int(args.max_clip_size),
         temporal_overlap=int(args.temporal_overlap),
@@ -104,6 +114,7 @@ def _session_config_from_args(
         tvai_workers=int(args.tvai_workers),
         tvai_denoise=bool(args.tvai_denoise),
         decode_backend=decode_backend_from_env(),
+        deinterlace=args.deinterlace,
         rtx_scale=int(args.rtx_scale),
         rtx_quality=str(args.rtx_quality).lower(),
         rtx_denoise=str(args.rtx_denoise).lower(),
@@ -111,10 +122,11 @@ def _session_config_from_args(
         vr_mode=str(args.vr_mode),
         vr_projection="auto",
         codec=codec,
+        encoder_vendor=encoder_vendor,
         encoder_settings=encoder_settings,
         lut_path=lut_path,
         sharpen_strength=float(args.sharpen),
-        retarget_high_fps=bool(args.retarget_high_fps),
+        retarget_high_fps=args.retarget_high_fps,
         frame_generation=args.frame_generation,
         upscale_model=args.upscale,
         upscale_height=int(args.upscale_height),
@@ -198,11 +210,29 @@ def _configure_logging(level: int) -> None:
     log_ffmpeg_errors()
 
 
+def _limit_cuda_to_device(device: str) -> str:
+    """Show CUDA only ``device`` (NVIDIA builds), so Jasna and every process it starts use it as cuda:0.
+    Must run before CUDA starts."""
+    import torch
+
+    from jasna.nvidia_gpus import MissingGpuError, limit_cuda_to
+
+    resolved = torch.device(device)
+    if resolved.type != "cuda" or torch.version.hip:
+        return device
+    try:
+        limit_cuda_to(resolved.index or 0)
+    except MissingGpuError as error:
+        sys.exit(f"Error: --device {device}: {error}")
+    return "cuda:0"
+
+
 def _configure_runtime(args: argparse.Namespace) -> None:
     _configure_logging(getattr(logging, args.log_level.upper()))
     from jasna.bootstrap import configure_process
 
     configure_process()
+    args.device = _limit_cuda_to_device(args.device)
 
 
 def _plan_folder(
@@ -314,18 +344,24 @@ def _restore_images(args: argparse.Namespace, jobs: list[tuple[Path, Path]], *, 
 
 
 def _run_streaming(args: argparse.Namespace, make_pipeline, input_video: Path | None) -> None:
-    from jasna.streaming import HlsStreamingServer
+    from jasna.streaming import HlsStreamingServer, reachable_from_other_devices
     from jasna.streaming_pipeline import run_streaming
 
     hls_server = HlsStreamingServer(
         segment_duration=float(args.stream_segment_duration),
+        host=str(args.stream_host),
         port=int(args.stream_port),
     )
     print(f"HLS stream: {hls_server.start()}")
-    print(f"Browser:    http://localhost:{args.stream_port}/")
+    print(f"Browser:    {hls_server.page_url}")
+    if reachable_from_other_devices(hls_server.host):
+        print(
+            "Warning:    other devices on your network can open this player without a password. "
+            "To allow only this PC, start with --stream-host 127.0.0.1"
+        )
     if not args.no_browser:
         import webbrowser
-        webbrowser.open(f"http://localhost:{args.stream_port}/")
+        webbrowser.open(hls_server.page_url)
     try:
         if input_video is not None:
             run_streaming(make_pipeline(input_video, input_video), hls_server)
@@ -353,8 +389,9 @@ def _run_videos(
     first_index: int,
     total: int,
 ) -> bool:
-    """Process videos one by one; returns False when a per-video command failed in a folder batch."""
+    """Process videos one by one; returns False when a video or its command failed in a folder batch."""
     from jasna.job_resume import ResumeMismatchError, run_with_resume_prompt
+    from jasna.pipeline import NoFramesWrittenError
     from jasna.post_export_action import PostExportVideoCommandError, run_post_export_video_command
 
     post_export_video_command = str(args.post_export_video_command).strip()
@@ -373,6 +410,12 @@ def _run_videos(
         except ResumeMismatchError as e:
             all_commands_ok = False
             print(f"Error processing {vid.name}: {e}. Run jasna in a terminal to replace it, or delete that folder.")
+            if not in_folder:
+                sys.exit(1)
+            continue
+        except NoFramesWrittenError as e:
+            all_commands_ok = False
+            print(f"Error processing {vid.name}: {e}")
             if not in_folder:
                 sys.exit(1)
             continue
@@ -395,18 +438,40 @@ def _ask_to_replace_progress(error) -> bool:
 
 
 def _reject_options_of_other_restoration_backend(
-    parser: argparse.ArgumentParser, args: argparse.Namespace, restoration_backend: str, *, auto_split: bool
+    parser: argparse.ArgumentParser, args: argparse.Namespace, restoration_backend: str, *, routing: bool
 ) -> None:
-    if restoration_backend != "ltx":
-        foreign_dests, needed = LTX_ONLY_ARG_DESTS, "ltx-basic, ltx, ltx-4step, ltx-8step or ltx-undistilled"
-    elif auto_split:  # its smaller mosaics run BasicVSR++
-        return
-    else:
-        foreign_dests, needed = BASICVSRPP_ONLY_ARG_DESTS, "basicvsrpp or --ltx-auto-split"
-    for dest in foreign_dests:
+    ltx_only = (LTX_ONLY_ARG_DESTS, "ltx-basic, ltx, ltx-4step, ltx-8step or ltx-undistilled")
+    basicvsrpp_only = (BASICVSRPP_ONLY_ARG_DESTS, "basicvsrpp or --ltx-auto-split")
+    restoration_only = (RESTORATION_ONLY_ARG_DESTS, "basicvsrpp or an LTX model")
+    foreign = {
+        "basicvsrpp": [ltx_only],
+        "ltx": [] if routing else [basicvsrpp_only],  # routing runs BasicVSR++ on smaller mosaics
+        "none": [ltx_only, basicvsrpp_only, restoration_only],
+    }[restoration_backend]
+    for foreign_dests, needed in foreign:
+        _reject_given_options(parser, args, foreign_dests, f"needs --restoration-model-name {needed}")
+
+
+def _reject_given_options(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, dests: tuple[str, ...], problem: str
+) -> None:
+    """A usage error ``--option problem`` for the first of ``dests`` given on the command line."""
+    for dest in dests:
         if getattr(args, dest) != parser.get_default(dest):
-            option = "--" + dest.replace("_", "-")
-            parser.error(f"{option} needs --restoration-model-name {needed}")
+            parser.error(f"--{dest.replace('_', '-')} {problem}")
+
+
+_NEEDS_A_FILE_OUTPUT = (
+    "stream", "segments", "fmp4", "codec", "video_encoder", "cq", "encoder_settings",
+    "post_export_video_command",
+)
+"""Options that need a video file; Y4M to stdout is raw video without a container."""
+
+_RESTORES_VIDEO = (
+    "stream", "segments", "ltx_auto_split", "restoration_model_name", "upscale", "frame_generation", "codec",
+    "video_encoder", "cq", "encoder_settings", "lut", "sharpen", "fmp4", "post_export_video_command",
+)
+"""Options of a restoration, which ``--scan-output`` does not run."""
 
 
 @dataclass(frozen=True)
@@ -420,21 +485,32 @@ class _CliPaths:
 
 def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> _CliPaths:
     """Option checks that need no GPU or runtime setup; each mistake is a usage error."""
+    scanning = args.scan_output is not None
+    if scanning:
+        if args.output is not None:
+            parser.error("--scan-output only scans and writes no video; leave out --output")
+        _reject_given_options(parser, args, _RESTORES_VIDEO, "does not work with --scan-output, which only scans")
     is_streaming = bool(args.stream)
-    if is_streaming and args.retarget_high_fps:
-        parser.error("--retarget-high-fps is only supported for offline exports")
+    if is_streaming and retarget_requested(
+        args.retarget_high_fps, args.restoration_model_name, keeps_source_rate=True, field_rate=False
+    ):
+        parser.error("--retarget-high-fps on is only supported for offline exports")
     if is_streaming and args.fmp4:
         parser.error("--fmp4 is only supported for offline exports")
     if is_streaming and args.frame_generation != "none":
         parser.error("--frame-generation is only supported for offline exports")
     if is_streaming and args.upscale != "none":
         parser.error("--upscale is only supported for offline exports")
+    if args.upscale == "dlss5" and sys.platform != "win32":
+        from jasna.upscale.dlss5 import DLSS5_NEEDS_WINDOWS
+
+        parser.error(DLSS5_NEEDS_WINDOWS)
     from jasna.post_export_action import validate_post_export_action
     with _usage_errors(parser):
         validate_post_export_action(str(args.post_export_action), str(args.post_export_command))
     if args.input is None and not is_streaming:
         parser.error("--input is required when not using --benchmark or --stream")
-    if args.output is None and not is_streaming:
+    if args.output is None and not is_streaming and not scanning:
         parser.error("--output is required when not using --benchmark or --stream")
 
     input_video = Path(args.input) if args.input else None
@@ -448,24 +524,24 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     from jasna.media.media_files import is_image, path_collision_key
     input_is_image = input_video is not None and is_image(input_video)
     input_is_dir = input_video is not None and input_video.is_dir()
+    if output_video == STDOUT_OUTPUT:
+        if input_is_image or input_is_dir:
+            parser.error("--output - writes one video to stdout; --input must be a video file")
+        _reject_given_options(parser, args, _NEEDS_A_FILE_OUTPUT, "needs a video file; it does not work with --output -")
+    if scanning:
+        if input_is_image:
+            parser.error("--scan-output scans videos; --input must be a video or a folder")
+        if not input_is_dir and path_collision_key(Path(args.scan_output)) == path_collision_key(input_video):
+            parser.error("--scan-output must not be the --input file")
     if (
         input_video is not None and output_video is not None and not input_is_dir
         and path_collision_key(output_video) == path_collision_key(input_video)
     ):
         parser.error("--output must not be the --input file")
     segments_spec = str(args.segments).strip()
-    auto_split = args.ltx_auto_split is not None
-    if auto_split:
-        if segments_spec:
-            parser.error("--segments cannot be combined with --ltx-auto-split")
-        if not 0 < args.ltx_auto_split <= 100:
-            parser.error("--ltx-auto-split must be a percentage above 0 and at most 100")
-        if args.fmp4:
-            parser.error("--fmp4 cannot be combined with --ltx-auto-split")
-        if args.frame_generation != "none":
-            parser.error("--frame-generation cannot be combined with --ltx-auto-split")
-        if args.upscale != "none":
-            parser.error("--upscale cannot be combined with --ltx-auto-split")
+    routing = args.ltx_auto_split != 0
+    if not 0 <= args.ltx_auto_split <= 100:
+        parser.error("--ltx-auto-split must be a percentage from 0 to 100; 0 turns it off")
     if segments_spec:
         if is_streaming:
             parser.error("--segments cannot be combined with --stream")
@@ -486,6 +562,11 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
 
     restoration_backend = CLI_RESTORATION_MODELS[args.restoration_model_name][0]
     if not input_is_image:
+        if restoration_backend == "none":
+            if is_streaming:
+                parser.error("--restoration-model-name none does not support --stream")
+            if segments_spec:
+                parser.error("--segments needs a restoration model; --restoration-model-name none changes the whole video")
         if restoration_backend == "ltx":
             model_option = f"--restoration-model-name {args.restoration_model_name}"
             if is_streaming:
@@ -495,18 +576,98 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
                 parser.error(f"LTX needs Linux kernel {minimum} or newer; this system runs {kernel}. "
                              "Update the system to use LTX.")
             unsupported = ltx_unsupported_options(
-                auto_split=auto_split, secondary_restoration=args.secondary_restoration, denoise_strength=args.denoise
+                routing=routing, secondary_restoration=args.secondary_restoration, denoise_strength=args.denoise
             )
             if "secondary_restoration" in unsupported:
-                parser.error(
-                    f"{model_option} supports --secondary-restoration {args.secondary_restoration} "
-                    "only with --ltx-auto-split"
-                )
+                parser.error(f"{model_option} does not support --secondary-restoration {args.secondary_restoration}")
             if "denoise_strength" in unsupported:
                 parser.error(f"{model_option} supports --denoise only with --ltx-auto-split")
-        _reject_options_of_other_restoration_backend(parser, args, restoration_backend, auto_split=auto_split)
+        _reject_options_of_other_restoration_backend(parser, args, restoration_backend, routing=routing)
 
     return _CliPaths(input_video, output_video, lut_arg or None, input_is_image, input_is_dir)
+
+
+def _detection_model(parser: argparse.ArgumentParser, args: argparse.Namespace) -> tuple[str, Path, float]:
+    """The detection model's name, weights and score threshold; a missing model is a usage error."""
+    from jasna.mosaic.detection_registry import (
+        coerce_detection_model_name,
+        discover_available_detection_models,
+        resolve_detection_model,
+    )
+
+    with _usage_errors(parser):
+        if not str(args.detection_model_path).strip():
+            available = discover_available_detection_models()
+            requested = coerce_detection_model_name(str(args.detection_model))
+            if available and requested not in available:
+                print(f"Warning: detection model '{requested}' not found in model_weights/. Available: {', '.join(available)}")
+        return resolve_detection_model(
+            str(args.detection_model), str(args.detection_model_path), args.detection_score_threshold
+        )
+
+
+def _scan_videos(parser: argparse.ArgumentParser, args: argparse.Namespace, paths: _CliPaths) -> None:
+    """--scan-output: write each video's mosaic scan as JSON; nothing is restored."""
+    import json
+
+    import torch
+
+    from jasna import __version__
+    from jasna.accelerator import AcceleratorVendor, device_context
+    from jasna.media.media_files import classify_folder
+    from jasna.media.probe import restoration_metadata
+    from jasna.mosaic_scan import scan_report
+    from jasna.session_factory import RestorationSession, scan_video
+
+    scan_output = Path(args.scan_output)
+    if paths.input_is_dir:
+        videos = classify_folder(paths.input)[1]
+        if not videos:
+            parser.error(f"No video files found in folder: {paths.input}")
+        if scan_output.is_file():
+            parser.error(f"--scan-output must be a folder when --input is a folder (got existing file: {scan_output})")
+        scan_output.mkdir(parents=True, exist_ok=True)
+        jobs = [(video, scan_output / f"{video.name}.scan.json") for video in videos]
+    else:
+        jobs = [(paths.input, scan_output)]
+    detection_model_name, detection_model_path, detection_score_threshold = _detection_model(parser, args)
+    with _usage_errors(parser):
+        config = _session_config_from_args(
+            args,
+            codec=DEFAULT_CODEC,
+            encoder_vendor=AcceleratorVendor.CPU,
+            encoder_settings={},
+            detection_model_name=detection_model_name,
+            detection_model_path=detection_model_path,
+            detection_score_threshold=detection_score_threshold,
+            restoration_model_path=default_restoration_model_path("basicvsrpp"),
+            lut_path=None,
+        )
+    with device_context(config.device):
+        session = RestorationSession(device=torch.device(config.device), restoration_pipeline=None, log_callback=None)
+        try:
+            for index, (video, report_path) in enumerate(jobs, start=1):
+                if paths.input_is_dir:
+                    print(f"[{index}/{len(jobs)}] Scanning {video.name} -> {report_path.name}")
+                try:
+                    metadata = restoration_metadata(str(video), config.deinterlace)
+                    samples = scan_video(config, session, video, metadata, on_progress=lambda _fraction: None)
+                except UnsupportedVideoError as e:
+                    print(f"Error processing {video.name}: {e}")
+                    if not paths.input_is_dir:
+                        sys.exit(1)
+                    continue
+                report = scan_report(
+                    samples,
+                    metadata,
+                    version=__version__,
+                    input_path=str(video),
+                    detection_model=config.detection_model_name,
+                    threshold=config.detection_score_threshold,
+                )
+                report_path.write_text(json.dumps(report, indent=1), encoding="utf-8")
+        finally:
+            session.close()
 
 
 def _stop_like_ctrl_c(signum, frame) -> None:
@@ -528,7 +689,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("Stopped")
         sys.exit(130)
-    except LicenseCheckStopped as exc:
+    except (LicenseCheckStopped, VideoPipeClosedError) as exc:
         print(exc, file=sys.stderr)
         sys.exit(1)
 
@@ -537,13 +698,24 @@ def _main() -> None:
     escape_unencodable_output(sys.stdout, sys.stderr)
     parser = build_parser()
     args = parser.parse_args()
+    if args.output is not None and Path(args.output) == STDOUT_OUTPUT:
+        if sys.stdout.isatty():
+            parser.error("--output - writes video for another program; pipe it, e.g. | x265 --y4m - -o out.hevc")
+        video_stdout()
+    if args.update:
+        from jasna.cli_update import run_update
+
+        run_update()
+        return
     if run_activation_options(parser, args, _configure_logging):
         return
 
     if not args.benchmark:
+        from jasna.cli_update import show_update_notice
         from jasna.license_status import start_pc_license_refresh
 
         start_pc_license_refresh()
+        show_update_notice()
     if args.benchmark:
         from jasna.benchmark import run_benchmark_cli
 
@@ -573,6 +745,11 @@ def _main() -> None:
         if not supports_frame_generation(args.device):
             parser.error(FRAME_GENERATION_NEEDS_RTX_40)
 
+    if args.scan_output is not None:
+        _scan_videos(parser, args, paths)
+        _run_post_export_action()
+        return
+
     folder_images: list[Path] = []
     folder_videos: list[Path] = []
     folder_output_dir: Path | None = None
@@ -593,43 +770,34 @@ def _main() -> None:
         _run_post_export_action()
         return
 
-    from jasna.mosaic.detection_registry import (
-        coerce_detection_model_name,
-        discover_available_detection_models,
-        resolve_detection_model,
-    )
-
-    with _usage_errors(parser):
-        if not str(args.detection_model_path).strip():
-            available = discover_available_detection_models()
-            requested = coerce_detection_model_name(str(args.detection_model))
-            if available and requested not in available:
-                print(f"Warning: detection model '{requested}' not found in model_weights/. Available: {', '.join(available)}")
-        detection_model_name, detection_model_path, detection_score_threshold = resolve_detection_model(
-            str(args.detection_model), str(args.detection_model_path), args.detection_score_threshold
-        )
-
-    restoration_model_path = Path(
+    detection_model_name, detection_model_path, detection_score_threshold = _detection_model(parser, args)
+    restoration_model_path = None if restoration_backend == "none" else Path(
         args.restoration_model_path or default_restoration_model_path(restoration_backend)
     )
-    if restoration_backend != "ltx" and not restoration_model_path.exists():
+    if restoration_backend == "basicvsrpp" and not restoration_model_path.exists():
         parser.error(f"restoration model not found: {restoration_model_path}")
 
     codec = DEFAULT_CODEC if args.codec is None else args.codec
-    from jasna.accelerator import device_context, vendor_for_device
+    from jasna.accelerator import device_context
 
     with _usage_errors(parser):
-        from jasna.media.encoder_settings import resolve_custom_encoder_settings
+        from jasna.accelerator import AcceleratorVendor
+        from jasna.media.video_encoder import resolve_job_encoder
 
-        encoder_settings = resolve_custom_encoder_settings(
-            str(args.encoder_settings),
-            cq=args.cq,
-            codec=codec,
-            vendor=vendor_for_device(str(args.device)),
-        )
+        if paths.output == STDOUT_OUTPUT:
+            encoder_vendor, encoder_settings = AcceleratorVendor.CPU, {}
+        else:
+            encoder_vendor, encoder_settings = resolve_job_encoder(
+                str(args.encoder_settings),
+                cq=args.cq,
+                codec=codec,
+                choice=args.video_encoder,
+                device=str(args.device),
+            )
         config = _session_config_from_args(
             args,
             codec=codec,
+            encoder_vendor=encoder_vendor,
             encoder_settings=encoder_settings,
             detection_model_name=detection_model_name,
             detection_model_path=detection_model_path,
@@ -645,14 +813,13 @@ def _main() -> None:
     ensure_ltx_model(config, segment_job.splice_plan.segments if segment_job is not None else None)
     ensure_dlss5_runtime(config)
 
-    from jasna.session_factory import build_job_pipeline, build_restoration_session, plan_job
+    from jasna.session_factory import build_job_pipeline, build_restoration_session
 
     with device_context(config.device):
         session = build_restoration_session(config, log_callback=None)
 
         def make_pipeline(vid_input: Path, out_path: Path):
-            job = plan_job(config, session, vid_input, out_path, segment_job, progress_callback=None)
-            return build_job_pipeline(config, session, vid_input, out_path, job, progress_callback=None)
+            return build_job_pipeline(config, session, vid_input, out_path, segment_job, progress_callback=None)
 
         def output_path_for(vid: Path) -> Path:
             if paths.input_is_dir:

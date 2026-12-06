@@ -44,6 +44,20 @@ def test_reset_jobs_for_run_prepares_every_status_and_preserves_job_options(
     assert all(widget._segments_btn.winfo_ismapped() for widget in panel._job_widgets)
 
 
+def test_a_fresh_start_starts_the_job_clock_over(tk_root, tmp_path: Path) -> None:
+    panel = QueuePanel(tk_root)
+    panel.add_jobs([JobItem(path=tmp_path / "a.mp4")])
+    [job] = panel.get_jobs()
+    job.begin_processing(0.0)
+    job.end_processing(JobStatus.ERROR, 50.0)
+
+    panel.reset_jobs_for_run()
+    job.begin_processing(100.0)
+    job.end_processing(JobStatus.COMPLETED, 110.0)
+
+    assert (job.started_at, job.elapsed_seconds) == (100.0, 10.0)
+
+
 def test_queue_footer_stacks_count_above_action_buttons(tk_root, show_window) -> None:
     tk_root.geometry("320x800")
     panel = QueuePanel(tk_root)
@@ -93,7 +107,9 @@ def test_large_queue_renders_one_page_and_restores_job_state(tk_root) -> None:
 
     processing_job = panel.get_jobs()[170]
     completed_job = panel.get_jobs()[171]
-    panel.update_job_status(completed_job.id, JobStatus.COMPLETED, 1.0, elapsed_seconds=65)
+    completed_job.begin_processing(0.0)
+    completed_job.end_processing(JobStatus.COMPLETED, 65.0)
+    panel.update_job_status(completed_job.id, JobStatus.COMPLETED, 1.0)
     panel.set_running(True, processing_job_id=processing_job.id)
     panel._change_page(8)
     tk_root.update()

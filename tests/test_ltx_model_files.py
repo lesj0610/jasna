@@ -37,6 +37,29 @@ def test_every_model_choice_has_its_own_transformer_file():
     assert bundle_names("undistilled", fast=True)[1:] == bundle_names("distilled", fast=False)[1:]
 
 
+@pytest.mark.parametrize("model", model_files.LTX_MODELS)
+@pytest.mark.parametrize("fast", [False, True])
+def test_previous_models_swap_only_the_2_and_4_step_transformers(model, fast):
+    current = bundle_names(model, fast=fast)
+    previous = bundle_names(model, fast=fast, previous=True)
+
+    assert previous[1:] == current[1:]
+    assert (previous[0] != current[0]) is (model in ("distilled2", "distilled4"))
+    assert previous[0] in model_files.LTX_DOWNLOADS
+    placeholder = LtxModelFiles.placeholder(model, fast=fast, previous=True)
+    assert placeholder.transformer_name == previous[0]
+
+
+def test_previous_models_are_downloaded_only_when_chosen(tmp_path):
+    for name in bundle_names("distilled4", fast=False):
+        (tmp_path / name).touch()
+
+    assert model_files.missing_downloads(tmp_path, "distilled4", fast=False) == []
+    assert [f.name for f in model_files.missing_downloads(tmp_path, "distilled4", fast=False, previous=True)] == [
+        bundle_names("distilled4", fast=False, previous=True)[0] + ".enc"
+    ]
+
+
 def test_every_model_has_a_default_vae_and_a_choice_overrides_it():
     transformer = bundle_names("distilled1", fast=False)[0]
     assert set(model_files.DEFAULT_VAES) == set(model_files.LTX_MODELS)
@@ -92,7 +115,7 @@ def test_outdated_encrypted_model_is_missing_until_verified_download_replaces_it
         LtxModelFiles.from_dir(tmp_path, "distilled2", fast=False)
     assert checked.call_count == 1
     monkeypatch.setattr(downloads.urllib.request, "urlopen", lambda request, **k: _response(request, current))
-    downloads.download_files(tmp_path, needed, None, mirror_first=False)
+    downloads.download_files(tmp_path, needed, None, sources=downloads.ltx_sources(False))
     assert transformer.read_bytes() == current
     assert model_files.model_installed(tmp_path, "distilled2", fast=False)
     assert model_files.missing_downloads(tmp_path, "distilled2", fast=False) == []
@@ -123,11 +146,11 @@ def test_download_verifies_and_replaces_atomically(tmp_path, monkeypatch):
     target = tmp_path / "models"
     progress = []
     ok = model_files.DownloadableFile("a.safetensors.enc", len(good), hashlib.sha256(good).hexdigest())
-    downloads.download_files(target, [ok], lambda done, total: progress.append((done, total)), mirror_first=False)
+    downloads.download_files(target, [ok], lambda done, total: progress.append((done, total)), sources=downloads.ltx_sources(False))
     assert (target / "a.safetensors.enc").read_bytes() == good and progress[-1] == (len(good), len(good))
     wrong = model_files.DownloadableFile("b.safetensors.enc", len(bad), hashlib.sha256(good).hexdigest())
     with pytest.raises(RuntimeError, match="checksum") as failure:
-        downloads.download_files(target, [wrong], None, mirror_first=False)
+        downloads.download_files(target, [wrong], None, sources=downloads.ltx_sources(False))
     assert f"{source.as_uri()}/b.safetensors.enc" in str(failure.value)
     assert sorted(p.name for p in target.iterdir()) == ["a.safetensors.enc"]
 
@@ -150,7 +173,7 @@ def test_download_resumes_its_partial_file(tmp_path, monkeypatch, status, served
 
     monkeypatch.setattr(downloads.urllib.request, "urlopen", open_url)
     progress = []
-    downloads.download_files(tmp_path, [file], lambda done, total: progress.append(done), mirror_first=False)
+    downloads.download_files(tmp_path, [file], lambda done, total: progress.append(done), sources=downloads.ltx_sources(False))
     assert ranges == ["bytes=5-"]
     assert (tmp_path / "model.enc").read_bytes() == content and progress[-1] == len(content)
     assert not (tmp_path / "model.enc.part").exists()
@@ -170,7 +193,7 @@ def test_bad_resume_restarts_from_the_first_byte(tmp_path, monkeypatch, partial,
         return _response(request, content)
 
     monkeypatch.setattr(downloads.urllib.request, "urlopen", open_url)
-    downloads.download_files(tmp_path, [file], None, mirror_first=False)
+    downloads.download_files(tmp_path, [file], None, sources=downloads.ltx_sources(False))
     assert ranges == ["bytes=5-", None]
     assert (tmp_path / "model.enc").read_bytes() == content and not (tmp_path / "model.enc.part").exists()
 
@@ -185,9 +208,24 @@ def test_failed_download_keeps_its_partial_file_and_names_the_direct_link(tmp_pa
 
     monkeypatch.setattr(downloads.urllib.request, "urlopen", unreachable)
     with pytest.raises(RuntimeError) as failure:
-        downloads.download_files(tmp_path, [file], None, mirror_first=False)
+        downloads.download_files(tmp_path, [file], None, sources=downloads.ltx_sources(False))
     assert f"{downloads.LTX_DOWNLOAD_URL}/model.enc" in str(failure.value) and str(tmp_path) in str(failure.value)
     assert (tmp_path / "model.enc.part").read_bytes() == b"model"
+
+
+def test_download_stops_once_it_gets_more_than_the_file_holds(tmp_path, monkeypatch):
+    content = b"model"
+    file = model_files.DownloadableFile("model.enc", len(content), hashlib.sha256(content).hexdigest())
+    monkeypatch.setattr(
+        downloads.urllib.request, "urlopen", lambda request, **kwargs: _response(request, bytes(12 << 20))
+    )
+    progress = []
+    with pytest.raises(RuntimeError, match="corrupted"):
+        downloads.download_files(
+            tmp_path, [file], lambda done, total: progress.append(done), sources=downloads.ltx_sources(False)
+        )
+    assert max(progress, default=0) <= len(content)
+    assert not list(tmp_path.iterdir())
 
 
 def _published(directory, content: bytes) -> str:
@@ -201,12 +239,12 @@ def test_download_falls_back_to_the_other_source(tmp_path, monkeypatch):
     file = model_files.DownloadableFile("model.enc", len(content), hashlib.sha256(content).hexdigest())
     monkeypatch.setattr(downloads, "LTX_DOWNLOAD_URL", (tmp_path / "unreachable").as_uri())
     monkeypatch.setattr(downloads, "LTX_MIRROR_URL", _published(tmp_path / "mirror", content))
-    downloads.download_files(tmp_path / "a", [file], None, mirror_first=False)
+    downloads.download_files(tmp_path / "a", [file], None, sources=downloads.ltx_sources(False))
     assert (tmp_path / "a" / "model.enc").read_bytes() == content
 
     monkeypatch.setattr(downloads, "LTX_DOWNLOAD_URL", _published(tmp_path / "main", content))
     monkeypatch.setattr(downloads, "LTX_MIRROR_URL", (tmp_path / "unreachable").as_uri())
-    downloads.download_files(tmp_path / "b", [file], None, mirror_first=True)
+    downloads.download_files(tmp_path / "b", [file], None, sources=downloads.ltx_sources(True))
     assert (tmp_path / "b" / "model.enc").read_bytes() == content
 
 
@@ -229,7 +267,7 @@ def test_download_uses_bundled_ca_for_primary_and_fallback_with_empty_system_tru
 
     monkeypatch.setattr(downloads.urllib.request, "urlopen", open_url)
     target = tmp_path / "models"
-    downloads.download_files(target, files, None, mirror_first=mirror_first)
+    downloads.download_files(target, files, None, sources=downloads.ltx_sources(mirror_first))
     primary, fallback = ((downloads.LTX_MIRROR_URL, downloads.LTX_DOWNLOAD_URL) if mirror_first
                          else (downloads.LTX_DOWNLOAD_URL, downloads.LTX_MIRROR_URL))
     assert [url for url, _, _ in requests] == [f"{primary}/first.enc", f"{fallback}/first.enc", f"{primary}/second.enc"]
@@ -242,15 +280,23 @@ def test_download_uses_bundled_ca_for_primary_and_fallback_with_empty_system_tru
     assert not list(target.glob("*.part"))
 
 
+@pytest.mark.parametrize(("language", "mirror_first"), [("zh", True), ("en", False), ("ja", False)])
+def test_only_the_chinese_ui_prefers_the_mirror(user_config_dir, language, mirror_first):
+    from jasna.user_settings import update_settings
+
+    update_settings(language=language)
+    assert downloads.mirror_preferred() is mirror_first
+
+
 def test_mirror_first_tries_the_mirror_before_the_main_source(tmp_path, monkeypatch):
     mirrored = b"mirror bytes"
     monkeypatch.setattr(downloads, "LTX_DOWNLOAD_URL", _published(tmp_path / "main", b"main bytes"))
     monkeypatch.setattr(downloads, "LTX_MIRROR_URL", _published(tmp_path / "mirror", mirrored))
     file = model_files.DownloadableFile("model.enc", len(mirrored), hashlib.sha256(mirrored).hexdigest())
-    downloads.download_files(tmp_path / "models", [file], None, mirror_first=True)
+    downloads.download_files(tmp_path / "models", [file], None, sources=downloads.ltx_sources(True))
     assert (tmp_path / "models" / "model.enc").read_bytes() == mirrored
     with pytest.raises(RuntimeError, match="checksum"):
-        downloads.download_files(tmp_path / "models", [file], None, mirror_first=False)
+        downloads.download_files(tmp_path / "models", [file], None, sources=downloads.ltx_sources(False))
 
 
 @pytest.fixture
@@ -286,6 +332,19 @@ def test_cli_offers_the_missing_model_only_when_ltx_runs(tmp_path, monkeypatch, 
     with pytest.raises(SystemExit, match="missing"):
         cli_downloads.ensure_ltx_model(ltx, None)
     assert "GB" in asked[0] and "ltx-restore-alpha1-distill8-int8" in asked[0]
+
+
+def test_cli_offers_the_previous_model_only_when_chosen(tmp_path, nvidia_vendor, download_prompt):
+    asked = download_prompt()
+    previous_name = bundle_names("distilled2", fast=False, previous=True)[0]
+    config = session_config(restoration_model_name="ltx", restoration_model_path=tmp_path, ltx_model="distilled2")
+
+    with pytest.raises(SystemExit, match="missing"):
+        cli_downloads.ensure_ltx_model(config, None)
+    with pytest.raises(SystemExit, match="missing"):
+        cli_downloads.ensure_ltx_model(replace(config, ltx_previous_models=True), None)
+
+    assert previous_name not in asked[0] and previous_name in asked[1]
 
 
 def test_cli_without_input_to_read_explains_the_download_instead_of_failing(tmp_path, nvidia_vendor, download_prompt):

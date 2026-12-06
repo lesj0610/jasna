@@ -23,9 +23,13 @@ if TYPE_CHECKING:
 
 
 def video_session_key(settings: AppSettings) -> tuple:
+    return (settings.detection_model, settings.detection_score_threshold) + restorer_session_key(settings)
+
+
+def restorer_session_key(settings: AppSettings) -> tuple:
+    """The settings the restoration session is built from, without the detector, which
+    ``RestorationSession.detection_model_for`` swaps by itself."""
     key = (
-        settings.detection_model,
-        settings.detection_score_threshold,
         settings.fp16_mode,
         settings.max_clip_size,
         settings.compile_basicvsrpp,
@@ -34,6 +38,7 @@ def video_session_key(settings: AppSettings) -> tuple:
         settings.restoration_model,
         settings.ltx_model,
         settings.ltx_fast,
+        settings.ltx_previous_models,
         settings.ltx_vae_encoder,
         settings.ltx_vae_decoder,
         settings.ltx_trial,
@@ -57,10 +62,14 @@ def video_session_key(settings: AppSettings) -> tuple:
     return key
 
 
+GUI_DEVICE = "cuda:0"
+
+
 def video_session_config(
     settings: AppSettings,
     *,
     codec: str,
+    encoder_vendor: str,
     encoder_settings: Mapping[str, object],
 ) -> SessionConfig:
     from jasna.engine_paths import default_restoration_model_path
@@ -72,17 +81,19 @@ def video_session_config(
     )
 
     det_name = coerce_detection_model_name(str(settings.detection_model))
-    standard_model = settings.restoration_model == "basicvsrpp"
-    ltx_unsupported = () if standard_model else ltx_unsupported_options(
-        auto_split=settings.ltx_auto_split,
+    restores = settings.restoration_model != "none"
+    ltx_unsupported = () if settings.restoration_model != "ltx" else ltx_unsupported_options(
+        routing=settings.ltx_auto_split,
         secondary_restoration=settings.secondary_restoration,
         denoise_strength=settings.denoise_strength,
     )
-    secondary_restoration = "none" if "secondary_restoration" in ltx_unsupported else settings.secondary_restoration
+    secondary_restoration = (
+        settings.secondary_restoration if restores and "secondary_restoration" not in ltx_unsupported else "none"
+    )
     return SessionConfig(
-        device="cuda:0",
+        device=GUI_DEVICE,
         fp16=bool(settings.fp16_mode),
-        batch_size=default_detection_batch_size("cuda:0"),
+        batch_size=default_detection_batch_size(GUI_DEVICE),
         detection_model_name=det_name,
         detection_model_path=require_detection_model_weights(det_name),
         detection_score_threshold=float(settings.detection_score_threshold),
@@ -90,12 +101,13 @@ def video_session_config(
         min_detection_duration=int(settings.min_detection_duration),
         scene_detection=bool(settings.scene_detection),
         restoration_model_name=settings.restoration_model,
-        restoration_model_path=default_restoration_model_path(settings.restoration_model),
+        restoration_model_path=default_restoration_model_path(settings.restoration_model) if restores else None,
         ltx_large_canvas=bool(settings.ltx_large_canvas),
         ltx_window_hop=window_hop(int(settings.ltx_overlap)),
         ltx_seed=int(settings.ltx_seed),
         ltx_fast=bool(settings.ltx_fast),
         ltx_model=settings.ltx_model,
+        ltx_previous_models=bool(settings.ltx_previous_models),
         ltx_vae_encoder=settings.ltx_vae_encoder,
         ltx_vae_decoder=settings.ltx_vae_decoder,
         ltx_trial=bool(settings.ltx_trial),
@@ -103,7 +115,7 @@ def video_session_config(
         compile_basicvsrpp=bool(settings.compile_basicvsrpp),
         max_clip_size=int(settings.max_clip_size),
         temporal_overlap=int(settings.temporal_overlap),
-        denoise_strength="none" if "denoise_strength" in ltx_unsupported else settings.denoise_strength,
+        denoise_strength=settings.denoise_strength if restores and "denoise_strength" not in ltx_unsupported else "none",
         secondary_restoration=secondary_restoration,
         tvai_ffmpeg_path=settings.tvai_ffmpeg_path,
         tvai_model=settings.tvai_model,
@@ -112,6 +124,7 @@ def video_session_config(
         tvai_workers=int(settings.tvai_workers),
         tvai_denoise=bool(settings.tvai_denoise and secondary_restoration == "tvai"),
         decode_backend=settings.decode_backend,
+        deinterlace=settings.deinterlace,
         rtx_scale=int(settings.rtx_scale),
         rtx_quality=settings.rtx_quality.lower(),
         rtx_denoise=settings.rtx_denoise.lower(),
@@ -119,10 +132,11 @@ def video_session_config(
         vr_mode=settings.vr_mode,
         vr_projection=settings.vr_projection,
         codec=codec,
+        encoder_vendor=encoder_vendor,
         encoder_settings=dict(encoder_settings),
         lut_path=(settings.lut_path or "").strip() or None,
         sharpen_strength=float(settings.sharpen_strength),
-        retarget_high_fps=bool(settings.retarget_high_fps),
+        retarget_high_fps=settings.retarget_high_fps,
         frame_generation=settings.frame_generation,
         upscale_model=settings.upscale_model,
         upscale_height=int(settings.upscale_height),
@@ -146,8 +160,16 @@ def build_video_session(
 ) -> RestorationSession:
     from jasna.session_factory import build_restoration_session
 
-    config = video_session_config(settings, codec=settings.codec, encoder_settings={})
-    return build_restoration_session(config, log_callback=log)
+    return build_restoration_session(_unencoded_config(settings), log_callback=log)
+
+
+def _unencoded_config(settings: AppSettings) -> SessionConfig:
+    """The config of the restoration session and of previews, which write no video. The encoder
+    is still the job's: above 4K its VRAM shapes the LTX canvas the preview shows."""
+    from jasna.media.video_encoder import resolve_encoder_vendor
+
+    encoder_vendor = resolve_encoder_vendor(settings.video_encoder, GUI_DEVICE, settings.codec)
+    return video_session_config(settings, codec=settings.codec, encoder_vendor=encoder_vendor, encoder_settings={})
 
 
 def build_preview_pipeline(
@@ -161,10 +183,13 @@ def build_preview_pipeline(
     """A ``Pipeline`` over the video at ``path`` for a preview pass (it never writes the output)."""
     from jasna.session_factory import build_pipeline
 
-    config = video_session_config(settings, codec=settings.codec, encoder_settings={})
-    pipeline = build_pipeline(config, session, path, path, segments=segments)
+    pipeline = build_pipeline(_unencoded_config(settings), session, path, path, segments=segments)
     pipeline.prepare(metadata)
     return pipeline
+
+
+def image_session_key(settings: AppSettings) -> tuple:
+    return settings.detection_model, settings.detection_score_threshold, settings.fp16_mode
 
 
 def build_image_session(
@@ -212,7 +237,7 @@ def release_session_memory(device: "torch.device") -> None:
 
 
 class SessionCache:
-    """One thread's video session, rebuilt when ``key(settings)`` changes.
+    """One thread's video (or still-image) session, rebuilt when ``key(settings)`` changes.
 
     Not thread-safe: each worker owns its cache and calls it from its own thread.
     ``on_close`` drops what still holds the old session (a pipeline, an LTX runtime)
@@ -228,9 +253,9 @@ class SessionCache:
         self._key_of = key
         self._on_close = on_close
         self._key: Hashable = None
-        self.session: RestorationSession | None = None
+        self.session: RestorationSession | ImageSession | None = None
 
-    def get(self, settings: AppSettings, build: Callable[[], RestorationSession]) -> RestorationSession:
+    def get(self, settings: AppSettings, build: Callable[[], RestorationSession | ImageSession]):
         key = self._key_of(settings)
         if self.session is None or key != self._key:
             self.close()

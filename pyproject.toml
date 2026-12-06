@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jasna"
-version = "0.12.4"
+version = "0.13.0"
 description = "Jasna"
 requires-python = ">=3.12"
 dependencies = [
   # Exact pin: the release VALI wheel is built against the same pyav-ffmpeg libraries
-  # this wheel bundles (av 18.1.1 ships newer libavcodec / libavformat builds), so bump both together.
-  "av==18.1.0",
+  # this wheel bundles, so bump both together.
+  "av==18.1.1",
   "numpy>=1.26",
   "psutil",
   "diffusers",
@@ -18,7 +18,8 @@ dependencies = [
   "safetensors>=0.6",
   "requests",
   "mmengine",
-  "opencv-python",
+  # 5.1.0.95 is the first release with win_arm64 wheels.
+  "opencv-python>=5.1.0.95",
   "Pillow",
   "tqdm",
   "customtkinter",
@@ -43,18 +44,24 @@ jasna = "jasna.main:main"
 nvidia = [
   # Unpinned: install with --extra-index-url https://download.pytorch.org/whl/cu132 for the CUDA build of torch.
   # torch-tensorrt carries the torch / tensorrt pairing itself, so the resolver picks a matching set.
-  "torch",
-  "torchvision",
-  "tensorrt",
-  "torch-tensorrt",
-  "nvidia-vfx",
+  "torch; platform_machine != 'ARM64'",
+  "torchvision; platform_machine != 'ARM64'",
+  # win_arm64 CUDA builds come from pypi.nvidia.com/nvtorch_oot (docs/en/development.md).
+  "torch==2.14.0+cu134; platform_machine == 'ARM64'",
+  "torchvision==0.29.0+cu134; platform_machine == 'ARM64'",
+  # These three and python_vali have no win_arm64 wheels (issue #641).
+  "tensorrt; platform_machine != 'ARM64'",
+  "torch-tensorrt; platform_machine != 'ARM64'",
+  "nvidia-vfx; platform_machine != 'ARM64'",
   "scipy",
   # torch.compile and the LTX Triton kernels; Linux torch wheels bring triton themselves.
-  "triton-windows; sys_platform == 'win32'",
+  "triton-windows; sys_platform == 'win32' and platform_machine != 'ARM64'",
+  # 3.8.0.post29 is the release with a win_arm64 wheel; it stays with the ARM64 torch build above.
+  "triton-windows==3.8.0.post29; sys_platform == 'win32' and platform_machine == 'ARM64'",
   # The VALI decode backend needs the corruption-tolerant fork (codeberg.org/Kruk2/vali,
   # DecodeSingleSurfaceAsyncDetailed); with the stock PyPI wheel the reader
   # falls back to PyAV at open time. Release builds use the fork wheel.
-  "python_vali==4.8.8",
+  "python_vali==4.8.8; platform_machine != 'ARM64'",
 ]
 amd = [
   # Exact AMD builds from stable.repo.amd.com/rocm/whl-next on both OSes.
@@ -67,7 +74,7 @@ amd = [
   # Newer transformers imports FSDP while resolving AutoBackbone, but the
   # Windows ROCm torch wheel intentionally has no distributed_c10d extension.
   "transformers==5.1.0",
-  "numpy==1.26.4",
+  "numpy==2.4.4",
 ]
 dev = [
   "nuitka>=2.4",

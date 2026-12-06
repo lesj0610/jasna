@@ -9,33 +9,52 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Mapping
+from typing import TYPE_CHECKING, Literal, Mapping
 
-RestorationModelName = Literal["basicvsrpp", "ltx"]
+from jasna.media.frame_rate import FrameRateRetarget, resolve_frame_rate_retarget, retarget_requested
+
+if TYPE_CHECKING:
+    from jasna.media.probe import VideoMetadata
+
+RestorationModelName = Literal["basicvsrpp", "ltx", "none"]
+""""none" restores no mosaics: the job only changes the whole video (frame generation, upscale, LUT...)."""
 LtxModelName = Literal["distilled1", "distilled2", "distilled4", "distilled", "undistilled"]
 LTX_DEFAULT_MODEL: LtxModelName = "distilled2"
 
 LTX_DEFAULT_SEED = 20260923
-LTX_AUTO_DEFAULT_PERCENT = 12
+LTX_AUTO_DEFAULT_PERCENT = 10
 # Frames two neighbouring LTX windows share: the hop stays whole latents and leaves room for
 # the crossfade after a window's unfused lead frames.
 LTX_OVERLAP_CHOICES = (17, 25, 33, 41, 49)
 LTX_DEFAULT_OVERLAP = 17
 SecondaryRestorationName = Literal["none", "unet-4x", "tvai", "rtx-super-res"]
 LTX_SECONDARY_RESTORATIONS: tuple[SecondaryRestorationName, ...] = ("none", "rtx-super-res")
-"""What LTX restoration supports without auto split; the others need BasicVSR++ parts."""
+"""What LTX restoration supports; the small mosaics it routes to BasicVSR++ get none."""
 
 DenoiseStrengthName = Literal["none", "low", "medium", "high"]
 VrModeName = Literal["auto", "off", "sbs", "sbs-fisheye", "tb"]
 VrProjectionName = Literal["auto", "raw", "fisheye", "gnomonic"]
 RtxQualityName = Literal["low", "medium", "high", "ultra"]
 RtxLevelName = Literal["none", "low", "medium", "high", "ultra"]
-CodecName = Literal["hevc", "h264", "av1"]
+CodecName = Literal["hevc", "h264", "av1", "ffv1", "prores"]
 DEFAULT_CODEC: CodecName = "hevc"
+VideoEncoderName = Literal["gpu", "cpu"]
+"""The user's encoder choice; "gpu" encodes on the CPU when the GPU cannot."""
+EncoderVendorName = Literal["nvidia", "amd", "cpu"]
+"""Whose encoder a job runs (``video_encoder.resolve_encoder_vendor``)."""
 LtxVaeName = Literal["auto", "full", "half", "max"]
 """An LTX video encoder or decoder size; "auto" is the model's own default."""
 DecodeBackendName = Literal["auto", "vali", "pyav-hw", "pyav-sw"]
+DeinterlaceName = Literal["off", "fast", "double"]
+"""How interlaced sources are deinterlaced while decoding ("fast" is bwdif at the source frame
+rate, "double" makes a frame of each field, at twice the rate); progressive sources are never
+touched."""
+DEFAULT_DEINTERLACE: DeinterlaceName = "off"
 FrameGenerationName = Literal["none", "2x"]
+RetargetHighFpsName = Literal["auto", "on", "off"]
+"""Whether 60/59.94 fps sources are restored at 30/29.97 fps; "auto" does it for LTX only, which
+takes about twice as long per frame as BasicVSR++."""
+DEFAULT_RETARGET_HIGH_FPS: RetargetHighFpsName = "auto"
 UpscaleModelName = Literal["none", "rtx-super-res", "span", "realplksr", "dlss5"]
 """Whole-frame upscaling before the encoder: NVIDIA RTX Super Res, the fast SPAN network, the
 slower, more detailed RealPLKSR network, or DLSS 5 (a user-supplied runtime, Windows only)."""
@@ -43,6 +62,17 @@ Dlss5PresetName = Literal["default", "j", "k", "l", "m"]
 """The DLSS Super Resolution model; L and M rebuild more fine texture than the others."""
 Dlss5StyleName = Literal["default", "natural", "cinematic"]
 UPSCALE_HEIGHTS = (1080, 1440, 2160)
+"""The heights the GUI offers by name; any even height from ``UPSCALE_MIN_HEIGHT`` to
+``UPSCALE_MAX_HEIGHT`` works."""
+UPSCALE_MIN_HEIGHT = 480
+# 8K: 16:9 at this height is 7680 px wide, near the 8192 px GPU HEVC/AV1 limit.
+UPSCALE_MAX_HEIGHT = 4320
+
+
+def is_valid_upscale_height(height: int) -> bool:
+    """Even, for 4:2:0 chroma, and within ``UPSCALE_MIN_HEIGHT``..``UPSCALE_MAX_HEIGHT``."""
+    return UPSCALE_MIN_HEIGHT <= height <= UPSCALE_MAX_HEIGHT and height % 2 == 0
+
 
 # Option defaults shared by the CLI (``jasna.cli_parser.build_parser``) and the GUI (``AppSettings``).
 DEFAULT_DETECTION_MODEL_NAME = "rfdetr-v6"
@@ -87,12 +117,15 @@ class SessionConfig:
     min_detection_duration: int
     scene_detection: bool
     restoration_model_name: RestorationModelName
-    restoration_model_path: Path
+    restoration_model_path: Path | None
+    """None exactly for restoration model "none"."""
     ltx_large_canvas: bool
     ltx_window_hop: int
     ltx_seed: int
     ltx_fast: bool
     ltx_model: LtxModelName
+    ltx_previous_models: bool
+    """The 2- and 4-step models' previous release instead of the current one."""
     ltx_vae_encoder: LtxVaeName
     ltx_vae_decoder: LtxVaeName
     ltx_trial: bool
@@ -113,9 +146,10 @@ class SessionConfig:
     rtx_deblur: RtxLevelName
     vr_mode: VrModeName
     codec: CodecName
+    encoder_vendor: EncoderVendorName
     encoder_settings: Mapping[str, object]
     lut_path: str | None
-    retarget_high_fps: bool
+    retarget_high_fps: RetargetHighFpsName
     frame_generation: FrameGenerationName
     upscale_model: UpscaleModelName
     upscale_height: int
@@ -133,6 +167,7 @@ class SessionConfig:
     sharpen_strength: float
     tvai_denoise: bool
     decode_backend: DecodeBackendName
+    deinterlace: DeinterlaceName
 
     def model_path(self, name: RestorationModelName) -> Path:
         """``restoration_model_path`` belongs to the job's model; another model loads from its
@@ -143,7 +178,27 @@ class SessionConfig:
             return self.restoration_model_path
         return default_restoration_model_path(name)
 
+    def frame_rate(self, metadata: "VideoMetadata", *, keeps_source_rate: bool) -> FrameRateRetarget:
+        """The frame rate the job restores ``metadata``'s video at; ``keeps_source_rate`` for a job
+        whose copied parts keep the source rate."""
+        return resolve_frame_rate_retarget(
+            metadata.video_fps_exact,
+            enabled=retarget_requested(
+                self.retarget_high_fps,
+                self.restoration_model_name,
+                keeps_source_rate=keeps_source_rate,
+                field_rate=metadata.field_rate,
+            ),
+            measured_fps=metadata.average_fps,
+        )
+
+    def deinterlace_for(self, metadata: "VideoMetadata") -> DeinterlaceName:
+        """The deinterlacing that runs on ``metadata``'s video: off for a progressive source."""
+        return self.deinterlace if metadata.interlaced_field_order is not None else "off"
+
     def __post_init__(self) -> None:
+        if (self.restoration_model_name == "none") != (self.restoration_model_path is None):
+            raise ValueError("Only restoration model none has no restoration model path")
         if self.batch_size <= 0:
             raise ValueError("Batch size must be > 0")
         if self.max_clip_size <= 0:
@@ -160,23 +215,23 @@ class SessionConfig:
             raise ValueError("Detection score threshold must be in [0, 1]")
         if not 0.0 <= self.sharpen_strength <= 1.0:
             raise ValueError("Sharpening must be in [0, 1]")
-        if self.upscale_height not in UPSCALE_HEIGHTS:
-            raise ValueError(f"Upscale height must be one of {', '.join(map(str, UPSCALE_HEIGHTS))}")
+        if not is_valid_upscale_height(self.upscale_height):
+            raise ValueError(
+                f"Upscale height must be an even number from {UPSCALE_MIN_HEIGHT} to {UPSCALE_MAX_HEIGHT}"
+            )
         if not 0.0 <= self.upscale_strength <= 1.0:
             raise ValueError("Upscale strength must be in [0, 1]")
         if not 0.0 <= self.upscale_dlss5_intensity <= 2.0:
             raise ValueError("DLSS 5 intensity must be in [0, 2]")
 
 
-def ltx_unsupported_options(*, auto_split: bool, secondary_restoration: str, denoise_strength: str) -> tuple[str, ...]:
-    """The chosen options, as ``SessionConfig`` field names, that an LTX job cannot use: without
-    auto split it has no BasicVSR++ parts for denoise or a secondary restoration other than
-    ``LTX_SECONDARY_RESTORATIONS``."""
-    if auto_split:
-        return ()
+def ltx_unsupported_options(*, routing: bool, secondary_restoration: str, denoise_strength: str) -> tuple[str, ...]:
+    """The chosen options, as ``SessionConfig`` field names, that an LTX job cannot use: a
+    secondary restoration other than ``LTX_SECONDARY_RESTORATIONS``, and denoise unless
+    ``routing`` sends small mosaics to BasicVSR++, which it applies to."""
     return tuple(
         name for name, unsupported in (
             ("secondary_restoration", secondary_restoration not in LTX_SECONDARY_RESTORATIONS),
-            ("denoise_strength", denoise_strength != "none"),
+            ("denoise_strength", denoise_strength != "none" and not routing),
         ) if unsupported
     )

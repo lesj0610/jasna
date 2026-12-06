@@ -17,7 +17,14 @@ import torch
 
 from factories import video_metadata
 from jasna.os_utils import resolve_executable
-from jasna.streaming import SEGMENT_WAIT_SECONDS, HlsStreamingServer, SegmentTimeline, _generate_vod_playlist
+from jasna.streaming import (
+    SEGMENT_WAIT_SECONDS,
+    HlsStreamingServer,
+    SegmentTimeline,
+    _generate_vod_playlist,
+    names_this_server,
+    reachable_from_other_devices,
+)
 from jasna.streaming_encoder import StreamingEncodeError, StreamingEncoder, _browser_audio_args
 from jasna.streaming_pipeline import _StreamingFrameWriter
 
@@ -39,7 +46,7 @@ def _finalize_segments(segments_dir: Path, *numbers: int) -> None:
 
 
 def _server(tmp_path=None, segment_duration: float = 4.0) -> HlsStreamingServer:
-    server = HlsStreamingServer(segment_duration=segment_duration, port=0)
+    server = HlsStreamingServer(host="127.0.0.1", segment_duration=segment_duration, port=0)
     server.segments_dir = tmp_path
     return server
 
@@ -676,7 +683,9 @@ def test_reencoded_surround_audio_plays_from_any_segment(tmp_path):
 # HTTP endpoints
 # ---------------------------------------------------------------------------
 
-def _http(port: int, path: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict | str, dict]:
+def _http(
+    port: int, path: str, method: str = "GET", body: dict | None = None, content_type: str = "application/json"
+) -> tuple[int, dict | str, dict]:
     """Status, body (decoded JSON when it is JSON) and lowercase headers of one request.
 
     The server listens on IPv4 only; on Windows a "localhost" client first tries ::1 for ~2 s.
@@ -684,7 +693,7 @@ def _http(port: int, path: str, method: str = "GET", body: dict | None = None) -
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}", method=method, data=data,
-        headers={"Content-Type": "application/json"} if data else {},
+        headers={"Content-Type": content_type} if data else {},
     )
     try:
         response = urllib.request.urlopen(request, timeout=SEGMENT_WAIT_SECONDS + 5)
@@ -702,11 +711,11 @@ def _http(port: int, path: str, method: str = "GET", body: dict | None = None) -
 
 @pytest.fixture
 def serve():
-    """Start an HLS server on a free port: ``serve(video=..., metadata=...)`` -> (server, port)."""
+    """Start an HLS server on a free port: ``serve(video=..., metadata=..., **server_options)`` -> (server, port)."""
     started = []
 
-    def start(*, segment_duration=4.0, video: Path | None = None, metadata=None):
-        server = HlsStreamingServer(segment_duration=segment_duration, port=0)
+    def start(*, video: Path | None = None, metadata=None, host: str = "127.0.0.1", **server_options):
+        server = HlsStreamingServer(host=host, port=0, **server_options)
         if video is not None:
             server.select_video(video, 0.0)
         if metadata is not None:
@@ -748,23 +757,71 @@ def video_file(tmp_path) -> Path:
     return path
 
 
-@pytest.mark.parametrize("path", ["/", "/status"])
-def test_responses_allow_any_origin(serve, path):
+@pytest.mark.parametrize(
+    ("host", "reachable"),
+    [("0.0.0.0", True), ("192.168.1.20", True), ("127.0.0.1", False), ("127.0.0.2", False)],
+)
+def test_only_a_loopback_address_keeps_the_player_on_this_pc(host, reachable):
+    assert reachable_from_other_devices(host) == reachable
+
+
+@pytest.mark.parametrize(
+    ("host", "bound", "page_host"),
+    [("localhost", "127.0.0.1", "localhost"), ("127.0.0.2", "127.0.0.2", "127.0.0.2")],
+)
+def test_server_listens_on_the_chosen_address_and_links_the_player_there(serve, host, bound, page_host):
+    server, port = serve(host=host)
+
+    with urllib.request.urlopen(f"http://{server.host}:{port}/", timeout=5) as response:
+        status = response.status
+
+    assert (server.host, server.page_url, status) == (bound, f"http://{page_host}:{port}/", 200)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status"), [("GET", "/", 200), ("GET", "/status", 200), ("OPTIONS", "/open", 501)]
+)
+def test_other_websites_get_no_cross_origin_permission(serve, method, path, status):
     _, port = serve()
-    status, _, headers = _http(port, path)
+    response_status, _, headers = _http(port, path, method)
 
-    assert status == 200
-    assert headers["access-control-allow-origin"] == "*"
-    assert "GET" in headers["access-control-allow-methods"]
+    assert (response_status, "access-control-allow-origin" in headers) == (status, False)
 
 
-def test_options_preflight(serve):
+@pytest.mark.parametrize(
+    ("host_header", "named"),
+    [(None, True), ("localhost:8765", True), ("LOCALHOST", True), ("127.0.0.1:8765", True), ("[::1]:8765", True),
+     ("192.168.1.20:8765", True), ("jasna-pc.lan:8765", True), ("attacker.example:8765", False),
+     ("localhost.attacker.example", False)],
+)
+def test_only_a_host_header_that_names_this_server_is_accepted(host_header, named):
+    assert names_this_server(host_header, frozenset({"localhost", "jasna-pc.lan"})) is named
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", "/status"), ("POST", "/open"), ("DELETE", "/open")])
+def test_a_page_that_rebinds_its_domain_to_this_pc_is_refused(serve, method, path):
     _, port = serve()
-    status, _, headers = _http(port, "/open", "OPTIONS")
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", method=method, data=b"{}" if method == "POST" else None,
+        headers={"Host": f"attacker.example:{port}", "Content-Type": "application/json"},
+    )
 
-    assert status == 204
-    assert headers["access-control-allow-origin"] == "*"
-    assert "Content-Type" in headers["access-control-allow-headers"]
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(request, timeout=5)
+
+    assert refused.value.code == 403
+
+
+@pytest.mark.parametrize(
+    ("path", "content_type", "status"),
+    [("/open", "application/json", 200), ("/open", "text/plain", 415), ("/api/browse", None, 415)],
+    ids=["open-json", "open-text", "browse-bare"],
+)
+def test_commands_need_a_json_request(serve, video_file, path, content_type, status):
+    _, port = serve(video=video_file, metadata=_metadata())
+    body = {"path": str(video_file)} if content_type else None
+
+    assert _http(port, path, "POST", body, content_type)[0] == status
 
 
 @pytest.mark.parametrize(

@@ -35,17 +35,18 @@ and a command line, and runs on your GPU.
 - **Restore mosaics in videos.** Only the mosaic areas change. [Quick start](#quick-start)
 - **Pick fast or detailed.** BasicVSR++ is fast and free; LTX is slower with more detail (supporters). [Choosing models](docs/en/models.md#restoration-model)
 - **Test LTX for free.** Trial mode shows how fast LTX runs on your PC. [LTX options](docs/en/models.md#ltx-options)
-- **Use LTX only where it helps.** Big mosaics get LTX, the rest BasicVSR++. [Mosaic scanning](docs/en/segments.md#mosaic-scanning)
+- **Use LTX only where it helps.** Big mosaics get LTX, the rest BasicVSR++. [LTX options](docs/en/models.md#ltx-options)
 - **Restore only some scenes.** Choose ranges with a preview in the Segment Editor. [Segment Editor](docs/en/segments.md#segment-editor-gui)
 - **Pause and continue.** Long LTX jobs keep their progress. [Pause and continue](docs/en/models.md#pause-and-continue)
 - **Sharpen restored areas.** UNet 4x, RTX Super Res or Topaz. [Secondary restoration](docs/en/models.md#secondary-restoration)
-- **Upscale the whole video** to 1080p, 1440p or 4K. [Upscale](docs/en/advanced_processing.md#upscale-the-whole-video)
+- **Upscale the whole video** to 1080p, 1440p, 4K or any height you choose. [Upscale](docs/en/advanced_processing.md#upscale-the-whole-video)
 - **Smoother motion.** Double the frame rate on RTX 40 and 50. [Frame generation](docs/en/gui.md#frame-generation)
+- **Only improve a video.** With restoration model None, Jasna skips mosaics and only upscales, smooths or color-grades the whole video. [No restoration model](docs/en/models.md#no-restoration-model)
 - **VR180 videos**, side by side or top/bottom. [VR180](docs/en/vr180.md)
 - **Still images** with SD 1.5 (supporters). [Images](docs/en/models.md#still-image-restoration-sd-15)
 - **Watch while it restores**, in the app or in a browser. [Video Player](docs/en/gui.md#video-player), [Streaming](docs/en/streaming.md)
-- **Many videos at once.** Queue, presets and an action when the queue is done. [Using the GUI](docs/en/gui.md#the-queue)
-- **Output extras.** Color LUT, sharpening, 60→30 FPS, play while it's being made. [Advanced processing](docs/en/advanced_processing.md)
+- **Many videos at once.** Queue, a preset per video, an action when the queue is done and a history of finished jobs. [Using the GUI](docs/en/gui.md#the-queue)
+- **Output extras.** Deinterlacing, color LUT, sharpening, 60→30 FPS, play while it's being made. [Advanced processing](docs/en/advanced_processing.md)
 - **Command line and rented GPUs.** [CLI](docs/en/cli.md), [Cloud GPUs](docs/en/cloud.md)
 
 ## What you need
@@ -67,8 +68,9 @@ and a command line, and runs on your GPU.
 - Disk format: NTFS on Windows; ext4, Btrfs, XFS or ZFS on Linux. Network disks
   are not supported. Use an SSD; on a hard disk (HDD) Jasna starts and loads
   models slowly.
-- LTX needs an NVIDIA RTX or AMD Radeon RX 7000/9000 GPU (AMD integrated GPUs
-  untested), at least 8 GB VRAM and 16 GB RAM; on Linux, kernel 5.8 or newer.
+- LTX needs an NVIDIA GTX 16-series (very slow), RTX or AMD Radeon RX 7000/9000
+  GPU (AMD integrated GPUs untested), at least 6 GB VRAM and 16 GB RAM; on Linux,
+  kernel 5.8 or newer.
   See [What LTX needs](docs/en/models.md#what-ltx-needs).
 
 | AMD GPU | Jasna | LTX |
@@ -108,7 +110,9 @@ and a command line, and runs on your GPU.
 
 **Your first job is slow.** On NVIDIA, Jasna first prepares the models for
 your exact GPU. This takes about **15–60 minutes**, only once. Close other
-apps and don't use the PC during this time. When you update Jasna, extract it
+apps and don't use the PC during this time. From the previous version, click
+the **New version** notice in the header to update in place (see
+[Updates](docs/en/gui.md#updates)). Otherwise, extract the new version
 into a new, empty folder (not over the old one) and copy the `model_weights`
 folder there, so you don't wait again. LTX may
 still ask to download its model again after an update. On AMD, only UNet 4x
@@ -204,12 +208,12 @@ jasna --input input_folder --output output_folder
 - [Choosing models](docs/en/models.md): detection models, BasicVSR++ or LTX,
   secondary restoration, SD 1.5 for images.
 - [Restoring only parts of a video](docs/en/segments.md): Segment Editor,
-  mosaic scan, LTX only for big mosaics.
+  mosaic scan.
 - [VR180 videos](docs/en/vr180.md): how side-by-side and top/bottom VR are handled.
 - [Tuning VRAM and GPU usage](docs/en/tuning.md): clip size, overlap, what to
   do when VRAM runs out.
 - [Advanced processing](docs/en/advanced_processing.md): denoise, 60→30 FPS,
-  color LUT, sharpening, upscaling the whole video, encoder quality, settings
+  color LUT, sharpening, upscaling the whole video, GPU or CPU encoder, encoder quality, settings
   saved in the video, actions after the queue.
 - [Streaming](docs/en/streaming.md): watch in the browser or in Stash.
 - [Cloud GPUs](docs/en/cloud.md): Jasna on a rented GPU (RunPod, Vast).
@@ -220,10 +224,33 @@ jasna --input input_folder --output output_folder
 
 ### Benchmarks
 
+LTX with Jasna 0.12.4 on **one hour of a typical 1080p video** (mosaics in about 6 of every 10
+minutes), Standard Quality model:
+
+| GPU | Default | Sharper large mosaics | Fast mode |
+| --- | ---: | ---: | ---: |
+| RTX 5090 | about 40 min | about 50 min | about 35 min |
+| RTX 5080 | about 1 h 5 min | about 1 h 25 min | about 55 min |
+| RTX 4080 | about 1 h 15 min | about 1 h 40 min | not available |
+| RTX 3090 | about 1 h 45 min | about 2 h 15 min | not available |
+
+More in
+[Choosing models](docs/en/models.md#how-long-it-takes) and the
+[LTX benchmark report](benchmarks/2026-11-24_ltx_gpus_30min.md).
+
+Jasna 0.13.0 is 25-38 % faster than 0.12.4 on every PC tested, also on rented
+GPUs (RunPod, Vast) with old server CPUs:
+[0.13.0 benchmark report](benchmarks/2026-12-05_ltx_release_cloud.md).
+
+<details>
+<summary>BasicVSR++</summary>
+
 On an RTX 5090 (Linux), Jasna 0.9.1 restored a 3:22 1080p video with
 BasicVSR++ in 34 seconds. Test settings, GPU memory and older versions are in
 the [full benchmark report](benchmarks/2026-07-26_release_matrix.md); newer
 results are in [benchmarks](benchmarks/).
+
+</details>
 
 ### Licensing
 

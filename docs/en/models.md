@@ -55,11 +55,11 @@ jasna --input input.mp4 --output output.mkv --restoration-model-name ltx
   one, the app offers **Trial mode** instead (see below); the CLI stops with
   an error.
 - **GPU**: NVIDIA RTX 30, 40 or 50-series. RTX 20-series should work, but
-  only the RTX 2080 Ti was tested. GTX 16-series is untested. AMD Radeon
-  RX 7000/9000 and Radeon AI PRO R9700 work on Linux; on Windows AMD is in
-  **beta**. AMD integrated GPUs are untested. See the
+  only the RTX 2080 Ti was tested. GTX 16-series works, but very slowly.
+  AMD Radeon RX 7000/9000 and Radeon AI PRO R9700 work on Linux; on Windows
+  AMD is in **beta**. AMD integrated GPUs are untested. See the
   [AMD GPU table](../../README.md#what-you-need).
-- **VRAM**: 8 GB minimum. More VRAM is faster: on smaller cards parts of the
+- **VRAM**: 6 GB minimum. More VRAM is faster: on smaller cards parts of the
   model are kept in system RAM.
 - **System RAM**: 16 GB minimum (LTX uses about 10 GB).
 - **Linux**: kernel 5.8 or newer (`uname -r` shows it). Older systems, such as
@@ -71,7 +71,7 @@ jasna --input input.mp4 --output output.mkv --restoration-model-name ltx
   | --- | ---: |
   | Standard Quality (default) | about 15 GB |
   | Fast mode | about 9 GB |
-  | Basic, Good, High or Top Quality, on top | about 13 GB more each |
+  | Basic, Good, High or Top Quality, or a previous model, on top | about 13 GB more each |
 
   If Hugging Face can't be reached (for example in China), Jasna uses
   hf-mirror.com automatically. If the download stops, start it again: it
@@ -80,8 +80,8 @@ jasna --input input.mp4 --output output.mkv --restoration-model-name ltx
 
 LTX does not work with streaming. Denoising is
 turned off with LTX, and of the secondary restorations only RTX Super Res works.
-With **LTX only for big mosaics** (`--ltx-auto-split`), the smaller mosaics
-restored by BasicVSR++ still use any secondary restoration and denoising.
+With **LTX only for big mosaics** (`--ltx-auto-split`), denoising works on
+the smaller mosaics that BasicVSR++ restores.
 
 Using ESET? If LTX won't start and the message names `ebehmonl.dll` or
 `ebehmoni.dll`, add the Jasna folder to ESET's Deep Behavioral Inspection
@@ -102,9 +102,9 @@ BasicVSR++ jobs without ranges do not resume.
 ### Downloading LTX yourself
 
 If the download in Jasna keeps failing, get the files in your browser from
-[huggingface.co/Kruk2/ltx-restore](https://huggingface.co/Kruk2/ltx-restore/tree/0.12.1)
-(or [hf-mirror.com](https://hf-mirror.com/Kruk2/ltx-restore/tree/0.12.1)).
-For Jasna 0.11.3 or older, use the `main` branch instead.
+[huggingface.co/Kruk2/ltx-restore](https://huggingface.co/Kruk2/ltx-restore/tree/0.13.0)
+(or [hf-mirror.com](https://hf-mirror.com/Kruk2/ltx-restore/tree/0.13.0)).
+For Jasna 0.12, use the `0.12.1` branch; for 0.11.3 or older, the `main` branch.
 You need the file of the model you picked plus its VAE files (4 files for Basic Quality, 3 for the
 others).
 
@@ -112,10 +112,11 @@ others).
 | --- | --- |
 | Basic Quality | `ltx-restore-alpha1-distill1-int8.safetensors.enc` |
 | Basic Quality + Fast mode | `ltx-restore-alpha1-distill1-nvfp4.safetensors.enc` |
-| Standard Quality | `ltx-restore-alpha1-distill2-int8.safetensors.enc` |
-| Standard Quality + Fast mode | `ltx-restore-alpha1-distill2-nvfp4.safetensors.enc` |
-| Good Quality | `ltx-restore-alpha1-distill4-int8.safetensors.enc` |
-| Good Quality + Fast mode | `ltx-restore-alpha1-distill4-nvfp4.safetensors.enc` |
+| Standard Quality | `ltx-restore-alpha2-distill2-int8.safetensors.enc` |
+| Standard Quality + Fast mode | `ltx-restore-alpha2-distill2-nvfp4.safetensors.enc` |
+| Good Quality | `ltx-restore-alpha2-distill4-int8.safetensors.enc` |
+| Good Quality + Fast mode | `ltx-restore-alpha2-distill4-nvfp4.safetensors.enc` |
+| Standard or Good Quality + Use previous LTX models | the same name with `alpha1` instead of `alpha2` |
 | High Quality | `ltx-restore-alpha1-distill8-int8.safetensors.enc` |
 | High Quality + Fast mode | `ltx-restore-alpha1-distill8-nvfp4.safetensors.enc` |
 | Top Quality | `ltx-restore-alpha1-int8.safetensors.enc` |
@@ -140,8 +141,11 @@ including `.enc`. Start the LTX job again; Jasna will not ask to download.
   Standard Quality takes about 1-2x the video's length. Basic and Top Quality show in the
   **Advanced** view. CLI: `--restoration-model-name ltx-basic` (Basic), `ltx` (Standard),
   `ltx-4step` (Good), `ltx-8step` (High) or `ltx-undistilled` (Top).
-- **Fast mode** (RTX 50-series only): about 1.4x faster, slightly less detail,
+- **Fast mode** (RTX 50-series only): the LTX step is about 1.4x faster (a whole video about 10 % faster), slightly less detail,
   smaller download. CLI: `--ltx-fast`.
+- **Use previous LTX models** (**Advanced** view): Standard and Good Quality use their models from
+  Jasna 0.12. Turn it on if you prefer the old look; Jasna downloads them when you start. CLI:
+  `--ltx-previous-models`.
 - **Sharper large mosaics**: more detail on big mosaics (close-ups, 4K).
   Most videos have some, so a whole video can take up to about 3x longer. Needs about 9 GB of free VRAM, so 12 GB cards can use it (16 GB cards for
   Segment Editor ranges); otherwise Jasna restores them normally. CLI:
@@ -155,9 +159,10 @@ including `.enc`. Start the LTX job again; Jasna will not ask to download.
 - **Trial mode**: runs LTX at full speed without the model or a license, so
   you can see how fast it is on your PC. The video is **not** restored.
   CLI: `--ltx-trial`.
-- **LTX only for big mosaics**: big mosaics get LTX, the rest the faster
-  BasicVSR++. Saves a lot of time on long videos. See
-  [Restoring only parts of a video](segments.md#cli---ltx-auto-split).
+- **LTX only for big mosaics**: big mosaics get LTX, the small ones the faster
+  BasicVSR++. A mosaic is big when its longest side, at its biggest, is at least
+  this share of the video height. 10% is a good start. Saves time on videos with
+  many small mosaics. CLI: `--ltx-auto-split 10`.
 - **LTX Encoder** and **LTX Decoder** (**Expert** view): leave them on **Auto**. **Max** is
   faster but a little softer. If Basic Quality looks too soft, set both to **Full**. Another
   choice is downloaded when you press Start. CLI: `--ltx-vae-encoder` and `--ltx-vae-decoder`.
@@ -168,25 +173,39 @@ BasicVSR++.
 
 ### How long it takes
 
-Rough time for **1 minute of 1080p video with mosaics on screen the whole
-time** (Standard Quality model, the default). Scenes without mosaics are much quicker.
-Good Quality is about 1.5x slower, High Quality about 2.5x slower and Top Quality
-about 5x slower. With **Sharper large mosaics** on, large mosaics take about 2.5x as long.
+Time for **one hour of a typical 1080p video** (mosaics in about 6 of every 10 minutes) with the
+Standard Quality model, the default:
 
-| GPU | Time | With Fast mode |
-| --- | ---: | ---: |
-| RTX 5090 | about 1 min | under 1 min |
-| RTX 4090 | about 1.5 min | not available |
-| RTX 5080 | about 2 min | about 1.5 min |
-| RTX 3090 | about 3 min | not available |
-| RTX 2080 Ti | about 10 min | not available |
+| GPU | Default | Sharper large mosaics | Fast mode |
+| --- | ---: | ---: | ---: |
+| RTX 5090 | about 40 min | about 50 min | about 35 min |
+| RTX 5080 | about 1 h 5 min | about 1 h 25 min | about 55 min |
+| RTX 4080 | about 1 h 15 min | about 1 h 40 min | not available |
+| RTX 3090 | about 1 h 45 min | about 2 h 15 min | not available |
 
+- Videos where mosaics often come and go take longer. Good Quality is about 1.5x slower, High
+  Quality about 2.5x and Top Quality about 5x. An RTX 4090 takes about 1.5x and an RTX 2080 Ti
+  about 10x the RTX 5090 time.
 - The first LTX run takes longer while Jasna prepares it for your GPU.
 - Progress shows four steps. The time left gets accurate after the first one.
 - LTX slows down when other apps use the GPU. Close games and browsers.
 - **Windows**: LTX fails with "Access is denied" while Windhawk runs inside
   Jasna. Exit Windhawk or add `jasna.exe` to its excluded processes. Jasna
   warns about this when it starts.
+
+### No restoration model
+
+Pick **None** in the **Model** tab when you only want to improve the whole
+video: frame generation, upscaling, a color LUT or sharpening. Jasna then
+doesn't look for mosaics or restore them, so it loads no restoration model.
+
+```bash
+jasna --input input.mp4 --output output.mkv --restoration-model-name none --frame-generation 2x
+```
+
+Deinterlacing an interlaced video and 60 → 30 FPS count too. Turn on at least
+one of those, or the job stops with "Nothing to do". Ranges and
+streaming need a restoration model.
 
 ## Secondary restoration
 

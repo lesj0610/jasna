@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import sys
 from dataclasses import fields, replace
+from unittest.mock import patch
 
 import pytest
 
@@ -18,7 +19,7 @@ from jasna.gui.settings_sections.restoration_model import RestorationModelSectio
 from jasna.gui.settings_sections.secondary import SecondarySection
 from jasna.gui.settings_sections.widgets import ValueOptionMenu
 from jasna.gui import ltx_models as ltx_models_module
-from factories import ltx_models
+from factories import ltx_models, pick
 
 pytestmark = pytest.mark.usefixtures("nvidia_vendor")
 
@@ -31,7 +32,7 @@ def test_value_option_menu_maps_values_to_labels_and_falls_back_to_the_first(tk_
     assert (menu.get(), menu.get_value()) == ("低", "low")
     menu.set_value("bogus")
     assert menu.get_value() == "none"
-    menu._dropdown_callback("低")
+    pick(menu, "low")
     assert picked == ["low"]
 
 
@@ -49,8 +50,7 @@ def panel_factory(monkeypatch, tmp_path, tk_root, user_config_dir):
 
 
 def _apply(panel, settings: AppSettings) -> None:
-    for section in panel._sections:
-        section.apply(settings)
+    panel._apply(settings)
 
 
 _NON_DEFAULT_SETTINGS = AppSettings(
@@ -70,7 +70,7 @@ _NON_DEFAULT_SETTINGS = AppSettings(
     rtx_denoise="none",
     rtx_deblur="low",
     upscale_model="rtx-super-res",
-    upscale_height=1440,
+    upscale_height=1200,
     upscale_strength=0.6,
     upscale_rtx_quality="ultra",
     upscale_rtx_denoise="low",
@@ -94,7 +94,7 @@ _NON_DEFAULT_SETTINGS = AppSettings(
     encoder_custom_args="preset=p5",
     sharpen_strength=0.35,
     lut_path="/luts/a.cube",
-    retarget_high_fps=True,
+    retarget_high_fps="on",
     frame_generation="2x",
     fmp4=True,
     post_export_action="command",
@@ -104,6 +104,7 @@ _NON_DEFAULT_SETTINGS = AppSettings(
     saved_progress_conflict="start_over",
     working_directory="/scratch",
     decode_backend="pyav-sw",
+    deinterlace="off",
 )
 
 
@@ -117,15 +118,18 @@ _NON_DEFAULT_SETTINGS = AppSettings(
             ltx_seed=99,
             ltx_large_canvas=True,
             ltx_overlap=33,
+            ltx_previous_models=True,
             ltx_vae_encoder="full",
             ltx_vae_decoder="half",
             decode_backend="vali",
             encoder_cq=28,
             upscale_model="span",
             upscale_height=1080,
+            deinterlace="double",
         ),
+        replace(AppSettings(), restoration_model="none", frame_generation="2x", encoder_cq=28),
     ],
-    ids=["standard", "ltx"],
+    ids=["standard", "ltx", "none"],
 )
 def test_settings_round_trip_through_panel(panel_factory, settings) -> None:
     panel = panel_factory()
@@ -196,6 +200,28 @@ def test_upscale_options_show_for_the_chosen_model(
     assert visible("upscale_dlss5_preset") is visible("upscale_dlss5_intensity") is dlss5_options_shown
     _apply(panel, AppSettings())
     assert not visible("upscale_height")
+
+
+def test_a_custom_upscale_height_is_typed_into_an_entry_shown_only_for_custom(panel_factory, show_window) -> None:
+    panel = panel_factory()
+    panel.winfo_toplevel().geometry("700x900")
+    panel.show_tab("upscale")
+    panel.pack(fill="both", expand=True)
+    _apply(panel, replace(AppSettings(), upscale_model="span", upscale_height=1440))
+    menu, entry = _widget(panel, "upscale_height"), _widget(panel, "upscale_height_custom")
+
+    def entry_shown() -> bool:
+        show_window(panel.winfo_toplevel())
+        return bool(entry.winfo_ismapped())
+
+    assert not entry_shown()
+    pick(menu, "custom")
+    assert entry_shown() and entry.get() == "1440"
+    entry.delete(0, "end")
+    entry.insert(0, "1600")
+    assert panel.get_settings().upscale_height == 1600
+    pick(menu, "1080")
+    assert not entry_shown() and panel.get_settings().upscale_height == 1080
 
 
 def test_sections_collect_every_setting_except_runtime_ones(panel_factory) -> None:
@@ -269,33 +295,54 @@ def test_codec_change_switches_cq_range_and_remembers_each_codec_value(panel_fac
     assert slider.get() == 26
 
 
+@pytest.mark.parametrize("codec", ["ffv1", "prores"])
+def test_codec_for_editing_locks_the_quality_and_saves_no_cq(panel_factory, codec) -> None:
+    panel = panel_factory()
+    encoding = next(section for section in panel._sections if isinstance(section, EncodingSection))
+    slider = _widget(panel, "encoder_cq")
+    encoding.apply(AppSettings(codec="hevc", encoder_cq=30))
+
+    _widget(panel, "codec").set_value(codec)
+    encoding._on_codec_changed(codec)
+    assert (slider.cget("state"), _widget(panel, "encoder_cq_val").cget("text")) == ("disabled", "—")
+    assert encoding.collect()["encoder_cq"] is None
+
+    _widget(panel, "codec").set_value("hevc")
+    encoding._on_codec_changed("hevc")
+    assert (slider.cget("state"), slider.get(), encoding.collect()["encoder_cq"]) == ("normal", 30, 30)
+
+
+def test_cpu_encoder_shows_its_crf_scale_and_keeps_the_choice(panel_factory) -> None:
+    panel = panel_factory()
+    encoding = next(section for section in panel._sections if isinstance(section, EncodingSection))
+    slider = _widget(panel, "encoder_cq")
+    encoding.apply(AppSettings(codec="av1", encoder_cq=40))
+
+    _widget(panel, "video_encoder").set_value("cpu")
+    encoding._on_video_encoder_changed("cpu")
+
+    assert (slider.cget("from_"), slider.cget("to"), slider.get()) == (1, 63, 30)
+    assert (encoding.collect()["video_encoder"], encoding.collect()["encoder_cq"]) == ("cpu", 30)
+
+
 @pytest.mark.parametrize(
-    ("settings", "expected"),
-    [(AppSettings(codec="hevc", encoder_cq=28), {"cq": 28}), (AppSettings(codec="h264"), {"cq": 25})],
-    ids=["literal-cq", "native-default"],
+    ("cq", "expected"), [(28, {"cq": 28}), (None, {"cq": 25})], ids=["literal-cq", "native-default"]
 )
-def test_job_encoder_settings_use_literal_or_native_default_cq(monkeypatch, settings, expected) -> None:
-    import jasna.accelerator as accelerator
-    from jasna.gui.processor import build_job_encoder_settings
+def test_job_encoder_settings_use_literal_or_native_default_cq(nvidia_vendor, cq, expected) -> None:
+    from jasna.media.video_encoder import resolve_job_encoder
 
-    monkeypatch.setattr(accelerator, "vendor_for_device", lambda: AcceleratorVendor.NVIDIA)
-
-    assert build_job_encoder_settings(settings, "h264") == expected
+    with patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=None):
+        assert resolve_job_encoder("", cq=cq, codec="h264", choice="gpu", device="cuda:0") == ("nvidia", expected)
 
 
-def test_processor_rejects_cq_in_custom_args(monkeypatch) -> None:
-    import jasna.accelerator as accelerator
-    from jasna.gui.processor import build_job_encoder_settings
+def test_job_encoder_rejects_cq_in_custom_args(nvidia_vendor) -> None:
+    from jasna.media.video_encoder import resolve_job_encoder
 
-    settings = AppSettings(encoder_cq=28, encoder_custom_args="cq=22")
-    monkeypatch.setattr(
-        accelerator,
-        "vendor_for_device",
-        lambda: AcceleratorVendor.NVIDIA,
-    )
-
-    with pytest.raises(ValueError, match="CQ.*custom encoder settings"):
-        build_job_encoder_settings(settings, "hevc")
+    with (
+        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=None),
+        pytest.raises(ValueError, match="CQ.*custom encoder settings"),
+    ):
+        resolve_job_encoder("cq=22", cq=28, codec="hevc", choice="gpu", device="cuda:0")
 
 
 def test_settings_panel_get_settings_is_locale_independent(panel_factory, gui_language) -> None:
@@ -379,19 +426,21 @@ def test_ltx_hides_standard_only_settings_and_restores_them(panel_factory) -> No
     assert _shown(panel._model_section._ltx_options)
 
     panel.set_view("advanced")
-    assert not _shown(processing) and not _shown(ltx_overlap_row)
+    deinterlace_row = _widget(panel, "deinterlace").master
+    assert _shown(processing) and _shown(deinterlace_row)
+    assert not _shown(overlap_row) and not _shown(ltx_overlap_row)
 
     _widget(panel, "ltx_auto_split")._toggle()
-    assert _shown(processing) and _shown(overlap_row)
+    assert _shown(overlap_row)
     _widget(panel, "ltx_auto_split")._toggle()
-    assert not _shown(processing)
+    assert not _shown(overlap_row)
 
     panel._model_section._cards["basicvsrpp"].radio.invoke()
 
     assert _shown(processing) and _shown(overlap_row)
     assert not _shown(panel._model_section._ltx_options)
 
-def test_ltx_offers_only_rtx_super_res_unless_auto_split(panel_factory) -> None:
+def test_ltx_offers_only_rtx_super_res_also_with_routing(panel_factory) -> None:
     panel = panel_factory(True)
     radios = panel._secondary_section._engine_radios
     _select_ltx(panel)
@@ -404,25 +453,25 @@ def test_ltx_offers_only_rtx_super_res_unless_auto_split(panel_factory) -> None:
     assert panel._secondary_section._ltx_only_note.winfo_manager()
 
     _widget(panel, "ltx_auto_split")._toggle()
-    assert radios["tvai"].cget("state") == _widget(panel, "rtx_scale").cget("state") == "normal"
-    assert not panel._secondary_section._ltx_only_note.winfo_manager()
+    assert radios["tvai"].cget("state") == _widget(panel, "rtx_scale").cget("state") == "disabled"
+    assert panel._secondary_section._ltx_only_note.winfo_manager()
 
 
-@pytest.mark.parametrize("auto_split,expected", [(False, "none"), (True, "unet-4x")])
-def test_ltx_clears_an_unavailable_secondary_restorer(panel_factory, monkeypatch, tmp_path, auto_split, expected) -> None:
+@pytest.mark.parametrize("routing", [False, True])
+def test_ltx_clears_an_unavailable_secondary_restorer(panel_factory, monkeypatch, tmp_path, routing) -> None:
     from jasna import engine_paths
 
     model = tmp_path / "unet-4x.onnx"
     model.touch()
     monkeypatch.setattr(engine_paths, "UNET4X_ONNX_PATH", model)
     panel = panel_factory(True)
-    if auto_split:
+    if routing:
         _widget(panel, "ltx_auto_split")._toggle()
     panel._secondary_section._engine_radios["unet-4x"].invoke()
 
     _select_ltx(panel)
 
-    assert panel.get_settings().secondary_restoration == expected
+    assert panel.get_settings().secondary_restoration == "none"
 
 
 def test_applying_ltx_with_an_unavailable_secondary_restorer_clears_it(panel_factory, monkeypatch, tmp_path) -> None:
@@ -617,6 +666,17 @@ def test_simple_view_keeps_the_ltx_model_choice_and_hides_its_tuning(panel_facto
     assert _shown(_widget(panel, "ltx_seed").master)
 
 
+@pytest.mark.parametrize(("view", "shown"), [("simple", False), ("advanced", True), ("expert", True)])
+def test_previous_ltx_models_switch_is_an_advanced_row_kept_while_hidden(panel_factory, view, shown) -> None:
+    panel = panel_factory(True)
+    _apply(panel, replace(AppSettings(), restoration_model="ltx", ltx_previous_models=True))
+
+    panel.set_view(view)
+
+    assert _shown(_widget(panel, "ltx_previous_models").master) is shown
+    assert panel.get_settings().ltx_previous_models is True
+
+
 @pytest.mark.parametrize(
     ("tab", "expected"),
     [
@@ -677,6 +737,19 @@ def test_each_view_offers_only_the_tabs_it_has_settings_in(panel_factory, show_w
     show_window(window)
     buttons = panel._tab_bar._buttons_dict.values()
     assert sum(button.winfo_width() for button in buttons) >= panel.winfo_width() * 0.9
+
+
+def test_without_a_restoration_model_only_whole_video_settings_show(panel_factory) -> None:
+    panel = panel_factory()
+    panel.set_view("expert")
+
+    panel._model_section._cards["none"].radio.invoke()
+
+    assert _offered_tabs(panel) == ["model", "upscale", "output", "images"]
+    panel.show_tab("upscale")
+    assert [type(section) for section in panel._sections if _shown(section.frame)] == [FrameUpscaleSection]
+    assert not _shown(_widget(panel, "max_clip_size").master)
+    assert _shown(_widget(panel, "deinterlace").master)
 
 
 def test_the_settings_view_is_remembered(panel_factory) -> None:

@@ -5,7 +5,7 @@ import logging
 import subprocess
 from fractions import Fraction
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import av
 import pytest
@@ -13,25 +13,33 @@ import torch
 from av.video.reformatter import Colorspace as AvColorspace, ColorRange as AvColorRange
 
 import jasna.media.encoder_options as encoder_options
+from jasna.accelerator import AcceleratorVendor
 from jasna.media.encoder_options import (
     DEFAULT_AV1_ENCODER_OPTIONS,
     DEFAULT_ENCODER_OPTIONS,
+    CPU_ENCODER_SPECS,
     DEFAULT_H264_ENCODER_OPTIONS,
     ENCODER_SPECS,
 )
-from jasna.media.probe import VideoMetadata
+from jasna.media.probe import VideoMetadata, get_video_meta_data
 from jasna.os_utils import resolve_executable
 from jasna.media.source_streams import SourceStreamCopier, _normalized_audio_layout
 from jasna.media.video_encoder import (
     ENCODE_BUFFER_SIZE,
     EncodeOrder,
     SlotHandoff,
+    _ContainerSink,
     _mov_container_options,
     VideoEncoder,
     nvenc_yuv_frame,
 )
 
-from factories import video_metadata, write_double_adts_aac_source, write_two_block_wma_source
+from factories import (
+    video_metadata,
+    write_damaged_wma_source,
+    write_double_adts_aac_source,
+    write_two_block_wma_source,
+)
 
 pytestmark = pytest.mark.usefixtures("nvidia_vendor")
 
@@ -48,6 +56,7 @@ def _make_encoder(tmp_path, encoder_settings=None, codec="hevc", **meta_override
     return VideoEncoder(
         file=str(tmp_path / "result.mkv"),
         device=torch.device("cuda:0"),
+        encoder_vendor=AcceleratorVendor.NVIDIA,
         metadata=_fake_metadata(**meta_overrides),
         codec=codec,
         encoder_settings=encoder_settings or {},
@@ -74,6 +83,7 @@ class TestContainerOptions:
         fragmented = VideoEncoder(
             file=str(tmp_path / "result.mp4"),
             device=torch.device("cuda:0"),
+            encoder_vendor=AcceleratorVendor.NVIDIA,
             metadata=_fake_metadata(),
             codec="hevc",
             encoder_settings={},
@@ -127,6 +137,7 @@ class TestEncoderOptions:
         enc = VideoEncoder(
             file=str(tmp_path / "part.nut"),
             device=torch.device("cuda:0"),
+            encoder_vendor=AcceleratorVendor.NVIDIA,
             metadata=_fake_metadata(),
             codec="hevc",
             encoder_settings={},
@@ -141,6 +152,7 @@ class TestEncoderOptions:
         enc = VideoEncoder(
             file=str(tmp_path / "part.nut"),
             device=torch.device("cuda:0"),
+            encoder_vendor=AcceleratorVendor.NVIDIA,
             metadata=_fake_metadata(),
             codec="hevc",
             encoder_settings={"g": "180"},
@@ -194,6 +206,11 @@ class TestEncoderOptions:
         assert enc.encoder_options["maxrate"] == "40000000"
         assert enc.encoder_options["bufsize"] == "80000000"
 
+    def test_double_rate_deinterlace_doubles_ceiling(self, tmp_path):
+        enc = _make_encoder(tmp_path, codec_name="hevc", video_bitrate=20_000_000, field_rate=True)
+        assert enc.encoder_options["maxrate"] == "50000000"
+        assert enc.encoder_options["bufsize"] == "100000000"
+
     def test_no_ceiling_without_source_bitrate(self, tmp_path):
         enc = _make_encoder(tmp_path, video_bitrate=0)
         assert "maxrate" not in enc.encoder_options
@@ -217,6 +234,7 @@ class TestEncoderOptions:
             VideoEncoder(
                 file=str(tmp_path / "o.mkv"),
                 device=torch.device("cuda:0"),
+                encoder_vendor=AcceleratorVendor.NVIDIA,
                 metadata=_fake_metadata(),
                 codec="vp9",
                 encoder_settings={},
@@ -236,12 +254,27 @@ class TestEncoderOptions:
         assert enc.encoder_options["spatial_aq"] == "0"
         assert "spatial-aq" not in enc.encoder_options
 
-    def test_leftover_options_raise(self, tmp_path):
-        enc = _make_encoder(tmp_path)
-        enc.out_stream = MagicMock()
-        enc.out_stream.codec_context.options = {"bogus": "1"}
-        with pytest.raises(ValueError, match="did not accept encoder option.*bogus"):
-            enc._validate_encoder_options()
+    def test_an_option_the_encoder_ignores_fails_the_output(self, tmp_path):
+        source = tmp_path / "source.mkv"
+        subprocess.run(
+            [resolve_executable("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=24",
+             "-frames:v", "1", "-c:v", "ffv1", str(source)],
+            check=True,
+        )
+        metadata = get_video_meta_data(str(source))
+        sink = _ContainerSink(
+            tmp_path / "out.mkv", device=torch.device("cpu"), metadata=metadata,
+            encoder_vendor=AcceleratorVendor.CPU, codec="h264", spec=CPU_ENCODER_SPECS["h264"],
+            encoder_options={"bogus": "1"}, output_fps=metadata.video_fps_exact, time_base=metadata.time_base,
+            smart_fragment=False, fmp4=False, settings=None,
+        )
+        sink.open()
+        try:
+            with pytest.raises(ValueError, match="did not accept encoder option.*bogus"):
+                sink.write_host_frame(torch.zeros((96, 64), dtype=torch.uint8), 0)
+                sink.finish(flush_video=True, copy_rest_of_source=False)
+        finally:
+            sink.close()
 
 
 class TestSharpening:
@@ -249,6 +282,7 @@ class TestSharpening:
         ten_bit = VideoEncoder(
             file=str(tmp_path / "a.mkv"),
             device=torch.device("cuda:0"),
+            encoder_vendor=AcceleratorVendor.NVIDIA,
             metadata=_fake_metadata(),
             codec="hevc",
             encoder_settings={},
@@ -257,6 +291,7 @@ class TestSharpening:
         eight_bit = VideoEncoder(
             file=str(tmp_path / "b.nut"),
             device=torch.device("cuda:0"),
+            encoder_vendor=AcceleratorVendor.NVIDIA,
             metadata=_fake_metadata(is_10bit=False),
             codec="hevc",
             encoder_settings={},
@@ -412,6 +447,7 @@ def test_encode_worker_failure_is_raised_when_the_output_closes(tmp_path):
     encoder = VideoEncoder(
         file=str(tmp_path / "result.mkv"),
         device=torch.device("cuda:0"),
+        encoder_vendor=AcceleratorVendor.NVIDIA,
         metadata=video_metadata(fps=12, num_frames=12, video_file=str(source), video_width=64, video_height=64),
         codec="hevc",
         encoder_settings={},
@@ -479,6 +515,20 @@ class TestSourceStreamPump:
         with av.open(str(destination)) as result:
             assert result.streams.audio[0].codec_context.name == "aac"
             assert sum(frame.samples for frame in result.decode(audio=0)) >= source_samples
+
+    def test_damaged_wma_packets_are_skipped_with_one_warning(self, tmp_path, caplog):
+        source = write_damaged_wma_source(tmp_path, damaged_packets=(3, 7))
+        destination = tmp_path / "result.mp4"
+        with caplog.at_level(logging.WARNING, logger="jasna.media.source_streams"):
+            with av.open(str(source)) as src, av.open(str(destination), "w") as dst:
+                _copier(src, dst, output_path=destination).drain()
+
+        assert [record.getMessage() for record in caplog.records if record.name == "jasna.media.source_streams"] == [
+            "Skipped 2 damaged audio packets in the source (stream 1)"
+        ]
+        with av.open(str(destination)) as result:
+            assert result.streams.audio[0].codec_context.name == "aac"
+            assert sum(frame.samples for frame in result.decode(audio=0)) > 0
 
     def test_copy_moves_packets_to_the_output_stream_and_skips_flush_packets(self, tmp_path):
         with av.open(str(tmp_path / "audio.mkv"), "w") as dst:
@@ -597,6 +647,7 @@ class TestResolveEncoderOptions:
             ("amd", "hevc", {"profile": "main"}, {"profile": "main", "bitdepth": None}),
             ("amd", "hevc", {"bitdepth": 8}, {"profile": "main", "bitdepth": "8"}),
             ("amd", "av1", {"bitdepth": 8}, {"profile": "main", "bitdepth": "8"}),
+            ("cpu", "hevc", {"profile": "main"}, {"profile": "main"}),
         ],
     )
     def test_eight_bit_request_encodes_eight_bit_frames(self, vendor, codec, settings, expected):
@@ -616,6 +667,7 @@ class TestResolveEncoderOptions:
             ("nvidia", "hevc", {"profile": "main10"}),
             ("amd", "hevc", {"profile": "main10"}),
             ("amd", "av1", {"profile": "main"}),
+            ("cpu", "hevc", {"profile": "main10"}),
         ],
     )
     def test_ten_bit_profiles_keep_ten_bit_frames(self, vendor, codec, settings):
@@ -712,3 +764,104 @@ class TestNvencLookaheadVram:
         spec, options = _nvenc_options(codec, {"rc-lookahead": rc_lookahead}, width=width, height=height)
         estimate = encoder_options.nvenc_vram_bytes(spec, options, width=width, height=height) / 2**20
         assert estimate == pytest.approx(measured_mib, rel=0.15)
+
+
+@pytest.mark.parametrize("codec", ["hevc", "h264", "av1"])
+def test_cpu_encoder_takes_the_cq_as_its_crf(codec):
+    from jasna.media.encoder_options import resolve_encoder_options
+
+    _, options = resolve_encoder_options(
+        AcceleratorVendor.CPU, codec, _fake_metadata(), {"cq": 18}, smart_fragment=False
+    )
+
+    assert options["crf"] == "18"
+    assert "cq" not in options
+
+
+def test_user_x265_params_keep_x265_quiet():
+    from jasna.media.encoder_options import resolve_encoder_options
+
+    _, options = resolve_encoder_options(
+        AcceleratorVendor.CPU, "hevc", _fake_metadata(), {"x265-params": "aq-mode=3"}, smart_fragment=False
+    )
+
+    assert options["x265-params"] == "log-level=error:aq-mode=3"
+
+
+def test_cpu_encoder_rejects_gpu_encoder_settings_and_takes_its_own():
+    from jasna.media.encoder_settings import validate_encoder_settings
+
+    with pytest.raises(ValueError, match="rc-lookahead"):
+        validate_encoder_settings({"rc-lookahead": 32}, codec="hevc", vendor="cpu")
+    assert validate_encoder_settings({"x265-params": "aq-mode=3"}, codec="hevc", vendor="cpu") == {
+        "x265-params": "aq-mode=3"
+    }
+
+
+@pytest.mark.parametrize(
+    ("choice", "gpu_failure", "custom", "expected"),
+    [
+        ("gpu", None, "rc-lookahead=8", ("nvidia", {"rc-lookahead": 8, "cq": 24})),
+        ("gpu", "hevc_nvenc: no device", "rc-lookahead=8", ("cpu", {"cq": 24})),
+        ("cpu", None, "x265-params=aq-mode=3", ("cpu", {"x265-params": "aq-mode=3", "cq": 24})),
+    ],
+    ids=["gpu", "gpu-falls-back-without-its-settings", "cpu"],
+)
+def test_job_encoder_falls_back_to_the_cpu_when_the_gpu_cannot_encode(choice, gpu_failure, custom, expected):
+    from jasna.media.video_encoder import resolve_job_encoder
+
+    with patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=gpu_failure):
+        assert resolve_job_encoder(custom, cq=24, codec="hevc", choice=choice, device="cuda:0") == expected
+
+
+@pytest.mark.parametrize("codec", ["ffv1", "prores"])
+def test_codecs_for_editing_take_no_cq_and_no_bitrate_cap(codec):
+    from jasna.media.encoder_options import resolve_encoder_options
+    from jasna.media.encoder_settings import resolve_encoder_settings
+
+    with pytest.raises(ValueError, match="has a fixed quality and takes no CQ"):
+        resolve_encoder_settings({}, cq=20, codec=codec, vendor="cpu")
+    settings = resolve_encoder_settings({}, cq=None, codec=codec, vendor="cpu")
+    _, options = resolve_encoder_options(AcceleratorVendor.CPU, codec, _fake_metadata(), settings, smart_fragment=False)
+
+    assert settings == {}
+    assert not {"cq", "crf", "maxrate", "bufsize"} & options.keys()
+
+
+@pytest.mark.parametrize(
+    ("codec", "custom", "settings"), [("ffv1", "slices=4", {"slices": 4}), ("prores", "profile=lt", {"profile": "lt"})]
+)
+def test_codecs_for_editing_always_run_on_the_cpu_and_keep_their_settings(codec, custom, settings):
+    from jasna.media.video_encoder import resolve_job_encoder
+
+    with patch("jasna.media.video_encoder.gpu_encoder_failure", side_effect=AssertionError("no GPU test")):
+        assert resolve_job_encoder(custom, cq=None, codec=codec, choice="gpu", device="cuda:0") == ("cpu", settings)
+
+
+def test_a_failed_gpu_encode_is_retried_for_the_next_job_and_a_working_one_is_kept(monkeypatch):
+    from jasna.media import video_encoder
+
+    session_limit = "hevc_nvenc: OpenEncodeSessionEx failed: incompatible client key (21)"
+    encodes = iter([session_limit, None, "not tried again"])
+    monkeypatch.setattr(video_encoder, "_missing_gpu_encoder", lambda device, codec: None)
+    monkeypatch.setattr(video_encoder, "_gpu_encode_failure", lambda device, codec: next(encodes))
+
+    jobs = [video_encoder.gpu_encoder_failure("cuda:7", "hevc") for _ in range(3)]
+
+    assert jobs == [session_limit, None, None]
+
+
+@pytest.mark.parametrize(
+    ("codec", "suffix", "message"),
+    [
+        ("prores", ".mp4", "A .mp4 file can't hold ProRes video. Save it as .mkv or .mov instead."),
+        ("ffv1", ".mov", "A .mov file can't hold FFV1 video. Save it as .mp4 or .mkv instead."),
+    ],
+)
+def test_an_output_file_type_that_cannot_hold_the_codec_fails_before_any_work(codec, suffix, message):
+    from jasna.media.probe import UnsupportedVideoError
+    from jasna.media.video_encoder import require_output_file_type
+
+    with pytest.raises(UnsupportedVideoError) as exc:
+        require_output_file_type(AcceleratorVendor.CPU, codec, Path(f"out{suffix}"))
+    assert str(exc.value) == message

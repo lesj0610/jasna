@@ -8,6 +8,11 @@ from jasna.gui.models import JobItem, JobStatus
 FINISHED_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.ERROR, JobStatus.SKIPPED})
 
 
+def queue_position(jobs: Iterable[JobItem]) -> int:
+    """The queue counter's first number: the finished jobs and the one being processed."""
+    return sum(job.status is not JobStatus.PENDING for job in jobs)
+
+
 class JobQueue:
     """Job order shared by the UI thread, which edits it, and the processor thread,
     which picks the next pending job while a run is going."""
@@ -73,11 +78,7 @@ class JobQueue:
             if index is None:
                 return None
             self._jobs.append(self._jobs.pop(index))
-            job.error_message = ""
-            job.output_path = None
-            job.status = JobStatus.PENDING
-            job.progress = 0.0
-            job.elapsed_seconds = None
+            job.reset_for_run()
             return index
 
     def clear(self) -> None:

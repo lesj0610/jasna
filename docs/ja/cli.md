@@ -1,7 +1,8 @@
 # CLI リファレンス
 
 コマンドラインでは、GUI でできることのほとんどができます。GUI だけの機能は、
-動画プレーヤー、LTX のシードのプレビュー、マスクの提案、対話型画像復元です。
+動画プレーヤー、LTX のシードのプレビュー、マスクの提案、対話型画像復元、ジョブの履歴、
+キューの動画ごとのプリセットです。
 `jasna --help` で常にすべてのオプションを表示できます。このページでは説明と
 例を紹介します。
 
@@ -39,10 +40,11 @@ $env:TEMP = 'Z:\Temp'
 | オプション | デフォルト | 説明 |
 | ------ | ------- | ----- |
 | `--version` | — | Jasna のバージョンを表示して終了します。 |
+| `--update` | — | Jasna の新しいバージョンをダウンロードして終了します。更新は Jasna が終了した数秒後に完了します。新しいバージョンの 1 つ前のバージョンからだけ使えます。それ以外は完全版のダウンロードページを表示します。 |
 | `--input` | — | 動画、画像、またはフォルダー。 |
-| `--output` | — | 出力ファイル。`--input` がフォルダーの場合は出力フォルダー。 |
+| `--output` | — | 出力ファイル。`--input` がフォルダーの場合は出力フォルダー。`-` にすると動画を別のプログラムに渡します。[別のエンコーダーに渡す](#別のエンコーダーに渡す)を参照。 |
 | `--output-pattern` | `{original}_out` | フォルダー処理での各出力の名前。`{original}` は入力ファイル名です。 |
-| `--device` | `cuda:0` | GPU の選択。AMD のカードも ROCm 経由で同じ `cuda:N` の名前を使います。 |
+| `--device` | `cuda:0` | GPU の選択。AMD のカードも ROCm 経由で同じ `cuda:N` の名前を使います。NVIDIA では、Jasna が動かすものすべてからほかのカードを隠します。 |
 | `--batch-size` | `4`、AMD は `8` | 検出のバッチサイズ。 |
 | `--fp16` / `--no-fp16` | オン | 半精度計算。VRAM が減り、速くなることが多く、見た目の画質は落ちません。 |
 | `--log-level` | `error` | `debug`、`info`、`warning`、`error`。 |
@@ -52,16 +54,17 @@ $env:TEMP = 'Z:\Temp'
 
 | オプション | デフォルト | 説明 |
 | ------ | ------- | ----- |
-| `--restoration-model-name` | `basicvsrpp` | 動画復元モデル：`basicvsrpp`（高速）、`ltx-basic`（基本画質の LTX：`ltx` より約 1.7 倍速く、少しやわらかい）、`ltx`（標準画質の LTX：より精細、かなり遅い。おすすめ）、`ltx-4step`（良好画質：`ltx` より少し精細で約 1.5 倍遅い）、`ltx-8step`（高画質：`ltx` より精細で約 2.5 倍遅い）、`ltx-undistilled`（最高画質：少し良く、`ltx` より約 5 倍遅い）。[モデルの選び方](models.md#復元モデル)を参照。 |
+| `--restoration-model-name` | `basicvsrpp` | 動画復元モデル：`basicvsrpp`（高速）、`ltx-basic`（基本画質の LTX：`ltx` より約 1.7 倍速く、少しやわらかい）、`ltx`（標準画質の LTX：より精細、かなり遅い。おすすめ）、`ltx-4step`（良好画質：`ltx` より少し精細で約 1.5 倍遅い）、`ltx-8step`（高画質：`ltx` より精細で約 2.5 倍遅い）、`ltx-undistilled`（最高画質：少し良く、`ltx` より約 5 倍遅い）、`none`（モザイクを復元せず、動画全体だけを改善。[復元モデルなし](models.md#復元モデルなし)を参照）。[モデルの選び方](models.md#復元モデル)を参照。 |
 | `--restoration-model-path` | `model_weights/lada_mosaic_restoration_model_generic_v1.2.pth`、LTX では `model_weights/ltx-restore` | 復元モデルの重み（LTX はフォルダー）。 |
 | `--ltx-fast` / `--no-ltx-fast` | オフ | LTX：約 1.4 倍高速、ディテールはわずかに減ります。RTX 50 シリーズのみ。他の GPU ではエラーで止まります。 |
+| `--ltx-previous-models` / `--no-ltx-previous-models` | オフ | LTX：`ltx` と `ltx-4step` で Jasna 0.12 のモデルを使います。以前の仕上がりが好みな場合に。ほかのモデルは変わりません。 |
 | `--ltx-large-canvas` / `--no-ltx-large-canvas` | オフ | LTX：大きなモザイクをより精細に。ほとんどの動画に大きなモザイクがあるため、動画全体で最大約 3 倍時間がかかります。空き VRAM が約 9 GB 必要で、12 GB のカードでも使えます。足りない場合、そのモザイクは通常どおり復元します。 |
 | `--ltx-overlap` | `17` | LTX：LTX が復元する区間どうしで共有するフレーム数（`17`、`25`、`33`、`41`、`49`）。モザイクが 4 秒以上続く場面では少ないほど速くなります。`33` は重なりの多い従来のモードです。 |
 | `--ltx-vae-encoder` | `auto` | LTX：LTX が動画を読み込む方法。`full`（最もシャープで最も遅い）、`half`（速い）、`max`（最速、少しやわらかい）。`auto`: `ltx-basic` は `half`、それ以外は `full`。アプリの **LTX エンコーダー**と同じです。 |
 | `--ltx-vae-decoder` | `auto` | LTX：LTX の結果を動画に戻す方法。`full`、`half`、`max`（上と同じ）。`auto`: `ltx-basic` は `max`、それ以外は `full`。アプリの **LTX デコーダー**と同じです。 |
 | `--ltx-seed` | `20260923` | LTX：シードを変えると結果が少し変わります。同じシードなら同じ結果になります。 |
 | `--ltx-trial` / `--no-ltx-trial` | オフ | LTX：モデルやライセンスなしで速度を試します。動画は復元されません。 |
-| `--ltx-auto-split` | — | LTX：大きなモザイク（動画の高さのこの割合以上、例 `12`）を LTX、小さなものを BasicVSR++ で復元します。フォルダーにも使えます。`--segments`、`--fmp4`、`--frame-generation`、`--upscale` とは併用できません。[区間](segments.md#cli---ltx-auto-split)を参照。 |
+| `--ltx-auto-split` | オフ | LTX：大きなモザイク（動画の高さのこの割合以上、例 `10`）を LTX、小さなものを BasicVSR++ で復元します。`--denoise` は小さなモザイクに効きます。[LTX のオプション](models.md#ltx-のオプション)を参照。 |
 | `--compile-basicvsrpp` / `--no-compile-basicvsrpp` | オン | BasicVSR++ をお使いの GPU 向けに準備します。約 3 倍速く、VRAM はほとんど増えません。初回は 15～60 分かかります。NVIDIA のみ。詳しくは[調整ガイド](tuning.md)。 |
 | `--max-clip-size` | `90` | 一度に復元するフレーム数。大きいほど安定して速くなりますが、VRAM を多く使います。収まる最大の値を使ってください。 |
 | `--temporal-overlap` | `8` | 隣り合うクリップが共有するフレーム数で、つなぎ目のちらつきを隠します。`8`～`20` が目安で、`--max-clip-size` の半分未満にしてください。 |
@@ -80,6 +83,27 @@ $env:TEMP = 'Z:\Temp'
 | `--max-detection-gap` | `2` | モザイクが同じ位置に再出現する場合、最大 N フレームの検出途切れを補完します。`0` で無効。LTX は常に 3 フレーム以下の途切れを補完します（4 以上で LTX にも適用）。 |
 | `--min-detection-duration` | `2` | N フレーム未満の検出を誤検出として破棄します（該当フレームは未処理のまま）。`0` で無効。 |
 | `--scene-detection` | オン | ハードカット（シーン切り替え）を検出し、その位置で追跡中のモザイククリップをすべて終了します。クリップが 2 つのショットにまたがりません。`--no-scene-detection` で無効化。 |
+
+### 復元せずにモザイクを探す
+
+`--scan-output` はモザイクを探して、その位置を JSON ファイルに書くだけです。
+復元はしません。検出モデルと `--detection-score-threshold` で 1 秒に 1 フレームを
+調べます。
+
+```bash
+jasna --input video.mp4 --scan-output video.scan.json
+```
+
+ファイルの中身：`jasna`（バージョン）、`input`、`duration`、`fps`、`width`、`height`、
+`detection_model`、`detection_score_threshold`、`interval`（調べる間隔、秒）、
+`samples`（調べた各フレームの時刻 `t`、最高の `score`、最大のモザイクの `size`
+（動画の高さに対する割合、VR は片目の高さ））、`ranges`（`--segments` と同じ秒単位の `start` と `end`、
+および `max_size`）。しきい値より低いサンプルも残るので、スキャンし直さずに別の
+しきい値を試せます。
+
+`--input` がフォルダーのときは `--scan-output` もフォルダーで、動画ごとに
+`<動画名>.scan.json` を書きます。画像は飛ばします。`--output` や、`--codec`、
+`--segments`、`--restoration-model-name` などの復元用オプションとは併用できません。
 
 ## 二次復元
 
@@ -102,7 +126,7 @@ $env:TEMP = 'Z:\Temp'
 | オプション | デフォルト | 説明 |
 | ------ | ------- | ----- |
 | `--upscale` | `none` | `span`（高速、NVIDIA・AMD）、`realplksr`（高精細・低速、NVIDIA・AMD）、`rtx-super-res`（NVIDIA）、または `dlss5`（Windows、RTX 40 または 50。RTX 30 でも動きますがとても遅い。初回にダウンロード）。詳しくは[高度な処理](advanced_processing.md)。 |
-| `--upscale-height` | `2160` | `1080`、`1440`、`2160`。すでにこの高さ以上の動画は拡大しません。 |
+| `--upscale-height` | `2160` | `480`〜`4320` の偶数（例：`1080`、`1440`、`2160`）。すでにこの高さ以上の動画は拡大しません。 |
 | `--upscale-strength` | `1.0` | 0〜1。下げると普通の拡大が混ざります。 |
 | `--upscale-rtx-quality` | `high` | `low`、`medium`、`high`、`ultra`。 |
 | `--upscale-rtx-denoise` | `none` | `none`、`low`、`medium`、`high`、`ultra`。 |
@@ -139,15 +163,17 @@ Ctrl+C、エラー、アプリ終了後は、同じコマンドを実行する�
 
 | オプション | デフォルト | 説明 |
 | ------ | ------- | ----- |
-| `--codec` | `hevc` | オフライン出力用の `hevc`、`h264`、`av1`。HLS ストリーミングは常に H.264 を使います。 |
-| `--cq` | GPU/コーデック別 | 動画の品質。低いほど高品質でファイルは大きくなります。NVIDIA のデフォルト: H.264 25、HEVC 28、AV1 35。AMD: H.264 24、HEVC 25、AV1 16。 |
+| `--codec` | `hevc` | オフライン出力用の `hevc`、`h264`、`av1`、`ffv1`（ロスレス）、`prores`（ProRes 422 HQ）。HLS ストリーミングは常に H.264 を使います。 |
+| `--video-encoder` | `gpu` | `gpu` はグラフィックカードでエンコードし、カードがそのコーデックをエンコードできない場合は CPU を使います。`cpu` は常に CPU を使います（遅いですが、どの PC でも動きます）。[ビデオエンコーダー](advanced_processing.md#ビデオエンコーダー)を参照。 |
+| `--cq` | GPU/コーデック別 | 動画の品質。低いほど高品質でファイルは大きくなります。NVIDIA のデフォルト: H.264 25、HEVC 28、AV1 35。AMD: H.264 24、HEVC 25、AV1 16。CPU エンコーダー: H.264 20、HEVC 22、AV1 30。 |
 | `--encoder-settings` | — | 高度な設定を JSON オブジェクトまたはカンマ区切りの `key=value` で指定。例: `{"rc-lookahead":32}` または `rc-lookahead=32,bf=4`。下記参照。 |
 | `--lut` | — | 動画の書き出し時に適用される `.cube` カラー LUT（1D または 3D）。アプリでは**出力**タブの**カラー LUT (.cube)** でも設定できます。 |
 | `--sharpen` | `0` | エンコード前に映像をシャープにします。`0`（無効）〜`1`（最強）。ffmpeg の `cas` フィルターと同じ結果になるため、再エンコードは不要です。詳しくは[高度な処理](advanced_processing.md)。 |
-| `--retarget-high-fps` | オフ | 1 フレームおきに残して 60 → 30 FPS（および 59.94 → 29.97）に変換。他のレートは変わらず、音声もずれません。`--stream` や `--segments` とは併用できません。 |
-| `--frame-generation` | `none` | `2x` で NVIDIA RTX Video Frame Generation によりフレームレートを 2 倍にし、動きを滑らかにします。RTX 40 シリーズ以降の GPU が必要です。音声と長さは変わりません。`--stream`、`--segments`、`--ltx-auto-split` とは併用できません。 |
-| `--fmp4` | オフ | 作成中の `.mp4` / `.mov` 出力をそのまま再生できます。中断してもファイルは再生可能なままです。`--stream`、`--segments`、`--ltx-auto-split` とは併用できません。詳しくは[高度な処理](advanced_processing.md)。 |
-| `--segments` | — | 1 本の動画のこの区間だけを復元します。秒または `mm:ss` で指定。例: `10-25,01:10-01:30.5`。`--stream`、`--retarget-high-fps`、`--fmp4`、`--ltx-auto-split`、`--frame-generation`、`--upscale` とは併用できず、画像やフォルダーの入力にも使えません。詳しくは[区間](segments.md)。 |
+| `--deinterlace` | `off` | `fast` はインターレース動画の櫛状の線を読み込み時に取り除きます。`double` はさらに各フィールドを1フレームにします（動きが滑らか、フレーム数2倍、時間も約2倍）。`off` では残ります。変更されるのはインターレース動画だけです。インターレース動画は `--segments` で一部だけ復元することはできません。詳しくは[高度な処理](advanced_processing.md#インターレース動画)。 |
+| `--retarget-high-fps` | auto | 1 フレームおきに残して 60 → 30 FPS（および 59.94 → 29.97）に変換。`auto`：LTX のときだけ、`on`：すべてのモデル、`off`：元のレートのまま。他のレートは変わらず、音声もずれません。`--segments` では `auto` は元のレートのままで、`on` は使えません。`--stream` では使えません。 |
+| `--frame-generation` | `none` | `2x` で NVIDIA RTX Video Frame Generation によりフレームレートを 2 倍にし、動きを滑らかにします。RTX 40 シリーズ以降の GPU が必要です。音声と長さは変わりません。`--stream`、`--segments` とは併用できません。 |
+| `--fmp4` | オフ | 作成中の `.mp4` / `.mov` 出力をそのまま再生できます。中断してもファイルは再生可能なままです。`--stream`、`--segments` とは併用できません。詳しくは[高度な処理](advanced_processing.md)。 |
+| `--segments` | — | 1 本の動画のこの区間だけを復元します。秒または `mm:ss` で指定。例: `10-25,01:10-01:30.5`。`--stream`、`--retarget-high-fps on`、`--fmp4`、`--frame-generation`、`--deinterlace double`、`--upscale` とは併用できず、画像やフォルダーの入力にも使えません。詳しくは[区間](segments.md)。 |
 | `--working-directory` | 出力ディレクトリ | 一時ファイルと保存済み進行状況の書き込み先。詳しくは[区間](segments.md)。 |
 
 ### コーデックの選び方
@@ -157,9 +183,16 @@ Ctrl+C、エラー、アプリ終了後は、同じコマンドを実行する�
 - **`h264`**: ほぼどこでも再生できます（古いテレビ、ブラウザー、動画編集
   ソフト）。8 ビットのみで、同じ品質ならファイルは大きくなります。
   ストリーミングでは常にこれを使います。
-- **`av1`**: 同じ品質で最も小さなファイルになり、10 ビットです。AV1 で
-  エンコードできる GPU（NVIDIA RTX 40 シリーズ、AMD RX 7000 以降）と、新しめの
-  プレーヤーが必要です。
+  GPU では縦横 4096 ピクセルまでなので、8K VR などの大きな動画には HEVC か AV1 を選んでください。
+- **`av1`**: 同じ品質で最も小さなファイルになり、10 ビットです。新しめの
+  プレーヤーが必要です。NVIDIA RTX 40 シリーズや AMD RX 7000 より古い GPU では
+  CPU でエンコードするため遅くなります。
+- **`ffv1`**: ロスレス、8 ビットで、すべてのフレームがキーフレームです。ファイルは
+  とても大きく、他のソフトでの編集や再エンコード向けです。常に CPU でエンコードし、
+  `--cq` は使えません。出力は `.mkv`（または `.mp4`）にしてください。`.mov` には入りません。
+- **`prores`**: ProRes 422 HQ、10 ビットで、動画編集ソフト向けです。ファイルは大きめです。
+  常に CPU でエンコードし、`--cq` は使えません。出力は `.mov`（または `.mkv`）にしてください。
+  `.mp4` には入りません。
 
 `--segments` を使う場合、出力は常に入力と同じコーデックになります。別の
 `--codec` を指定するとエラーで止まります。`--cq` と `--encoder-settings` は、
@@ -174,6 +207,7 @@ Ctrl+C、エラー、アプリ終了後は、同じコマンドを実行する�
 | --- | ---: | ---: | ---: | --- |
 | NVIDIA | 25 | 28 | 35 | H.264/HEVC は 1–51、AV1 は 1–63 |
 | AMD | 24 | 25 | 16 | H.264/HEVC は 0–51、AV1 は 1–51 |
+| CPU エンコーダー（CRF） | 20 | 22 | 30 | H.264/HEVC は 0–51、AV1 は 1–63 |
 
 NVIDIA では CQ 0 は「自動」を意味するため、Jasna では 1 以上の値が必要です。
 GUI はコーデックごとに別の CQ 値を記憶します。
@@ -282,11 +316,52 @@ NVIDIA H.264 は復元したディテールを保つためにより多くのビ�
 
 </details>
 
+<details>
+<summary>CPU エンコーダーのキー（`--video-encoder cpu`）</summary>
+
+| キー | 内容 |
+| --- | ------------ |
+| `cq` | CRF：目標品質。低いほど高品質でファイルは大きくなります。デフォルト：H.264 20、HEVC 22、AV1 30。 |
+| `preset` | 速度と品質のバランス。x264/x265：`ultrafast` … `medium`（デフォルト）… `veryslow`。AV1：`0`–`13`、低いほど遅く高品質（デフォルト `8`）。 |
+| `g` | キーフレーム間隔（フレーム数）。 |
+| `maxrate` / `bufsize` | ビットレート上限。元動画のビットレートから自動で設定されます（上記参照）。 |
+| `tune`、`profile`、`bf` | H.264/HEVC のみ。 |
+| `x264-params` / `x265-params` / `svtav1-params` | エンコーダー自身のオプション。`key=value` を `:` でつなぎます。例：`x265-params=aq-mode=3:psy-rd=2`。 |
+| FFV1 | 使えるのは `level`、`slices`、`slicecrc`、`context`、`coder`、`g`（キーフレーム間隔、デフォルト 1）だけです。 |
+| ProRes | 使えるのは `profile`（`proxy`、`lt`、`standard`、デフォルトの `hq`）と `vendor`（例：`apl0`）だけです。 |
+
+</details>
+
+### 別のエンコーダーに渡す
+
+`--output -` にすると、ファイルを保存する代わりに動画を無圧縮（Y4M）で別のプログラムに
+渡します。お使いの x264、x265、SVT-AV1、FFmpeg でエンコードできます：
+
+```bash
+jasna --input in.mp4 --output - | x265 --y4m - -o out.hevc
+```
+
+動画は元動画のフレームレート、8 ビットまたは 10 ビット、色範囲のままです。
+メッセージと進行状況はこれまでどおりターミナルに表示されます。アップスケール、
+フレーム生成、LUT、シャープネスはそのまま使えます。
+
+パイプには音声が入りません。音声を残すには、FFmpeg で元動画から取ります：
+
+```bash
+jasna --input in.mp4 --output - | ffmpeg -i - -i in.mp4 -map 0:v -map 1:a? -c:v libx265 -crf 20 -c:a copy out.mkv
+```
+
+制限：固定フレームレートの動画のみ、入力は動画ファイル 1 つ、`--segments`、
+`--stream`、`--fmp4`、`--codec`、`--video-encoder`、`--cq`、
+`--encoder-settings`、`--post-export-video-command` は使えません。
+LTX の保存済みの作業は入力動画の名前で、現在のフォルダー、または `--working-directory` に置かれます。
+
 ## ストリーミング
 
 | オプション | デフォルト | 説明 |
 | ------ | ------- | ----- |
 | `--stream` | オフ | HLS ストリーミングモード。ファイル出力はありません。詳しくは[ストリーミング](streaming.md)。 |
+| `--stream-host` | `0.0.0.0` | 待ち受けるアドレス。`0.0.0.0` では同じネットワークの他の端末もプレーヤーを開けます。`127.0.0.1` ではこの PC だけです。 |
 | `--stream-port` | `8765` | HTTP ポート。 |
 | `--stream-segment-duration` | `4.0` | HLS セグメント長（秒）。 |
 | `--no-browser` | オフ | ブラウザウィンドウを開きません。 |

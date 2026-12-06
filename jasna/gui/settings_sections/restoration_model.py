@@ -1,4 +1,4 @@
-"""Restoration model choice (BasicVSR++ or LTX) and the LTX options."""
+"""Restoration model choice (BasicVSR++, LTX or none) and the LTX options."""
 
 import random
 from typing import Callable, get_args
@@ -38,7 +38,7 @@ from jasna.session_config import (
     LtxVaeName,
 )
 
-_MODELS = ("basicvsrpp", "ltx")
+_MODELS = ("basicvsrpp", "ltx", "none")
 # The simple view leaves out the barely faster and the much slower LTX variants.
 SIMPLE_LTX_MODELS = ("distilled2", "distilled4", "distilled")
 
@@ -108,10 +108,12 @@ class RestorationModelSection:
         self._cards_frame.pack(fill="x")
         self._cards_frame.grid_columnconfigure((0, 1), weight=1, uniform="model")
         self._cards = {}
-        for column, value in enumerate(_MODELS):
+        for column, value in enumerate(_MODELS[:2]):
             card = _ModelCard(self._cards_frame, self._model, value, self._on_card_selected)
             card.grid(row=0, column=column, sticky="nsew", padx=(0, 4) if column == 0 else (4, 0))
             self._cards[value] = card
+        self._cards["none"] = _ModelCard(self._cards_frame, self._model, "none", self._on_card_selected)
+        self._cards["none"].grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
 
         self._download_row = ctk.CTkFrame(inner, fg_color="transparent")
         self._download_label = ctk.CTkLabel(
@@ -163,6 +165,12 @@ class RestorationModelSection:
         self._widgets["ltx_fast"] = CompactSwitch(self._fast_row, self._on_ltx_choice_changed, Colors.BG_CARD)
         self._widgets["ltx_fast"].pack(side="right", padx=12, pady=8)
         Tooltip(self._widgets["ltx_fast"], get_tooltip("ltx_fast"))
+
+        previous_row = ctk.CTkFrame(self._ltx_options, fg_color="transparent")
+        add_setting_label(previous_row, "ltx_previous_models", in_card=True)
+        self._widgets["ltx_previous_models"] = CompactSwitch(previous_row, self._on_files_changed, Colors.BG_CARD)
+        self._widgets["ltx_previous_models"].pack(side="right", padx=12, pady=8)
+        Tooltip(self._widgets["ltx_previous_models"], get_tooltip("ltx_previous_models"))
 
         large_row = ctk.CTkFrame(self._ltx_options, fg_color="transparent")
         add_setting_label(large_row, "ltx_large_canvas", in_card=True)
@@ -231,6 +239,7 @@ class RestorationModelSection:
             Row(model_row, dict(fill="x"), "simple"),
             Row(self._fast_row, dict(fill="x"), "simple"),
             Row(seed_row, dict(fill="x"), "expert"),
+            Row(previous_row, dict(fill="x"), "advanced"),
             Row(large_row, dict(fill="x"), "advanced"),
             Row(auto_row, dict(fill="x"), "advanced"),
             Row(overlap_row, dict(fill="x"), "expert"),
@@ -248,7 +257,7 @@ class RestorationModelSection:
         self._widgets[key] = option_menu(
             row,
             {choice: t(f"ltx_vae_{choice}") for choice in get_args(LtxVaeName)},
-            lambda _choice: self._on_vae_changed(),
+            lambda _choice: self._on_files_changed(),
             width=160,
             background=Colors.BG_PANEL,
         )
@@ -256,13 +265,15 @@ class RestorationModelSection:
         self._widgets[key].set_value("auto")
         return row
 
-    def _use_chosen_vaes(self) -> None:
-        self._ltx_models.set_vaes(
-            self._widgets["ltx_vae_encoder"].get_value(), self._widgets["ltx_vae_decoder"].get_value()
+    def _use_chosen_files(self) -> None:
+        self._ltx_models.set_file_choice(
+            self._widgets["ltx_vae_encoder"].get_value(),
+            self._widgets["ltx_vae_decoder"].get_value(),
+            self._widgets["ltx_previous_models"].get() == 1,
         )
 
-    def _on_vae_changed(self) -> None:
-        self._use_chosen_vaes()
+    def _on_files_changed(self) -> None:
+        self._use_chosen_files()
         self.refresh()
         self._on_modified()
 
@@ -337,18 +348,26 @@ class RestorationModelSection:
             self._ltx_models.state, self._ltx_model.get_value(), self._fast(), self._vendor, trial=self._trial()
         )
 
+    def unavailable_reason_for(self, settings) -> str | None:
+        """Why the LTX model of ``settings`` cannot restore right now (None when it can)."""
+        # The install state is for the VAE and model release shown; a preset's other files are checked when its job runs.
+        return run_unavailable_reason(
+            self._ltx_models.state, settings.ltx_model, settings.ltx_fast, self._vendor, trial=settings.ltx_trial
+        )
+
     def _refresh_widgets(self) -> None:
         state = self._ltx_models.state
         editable = self._enabled and not self._ltx_models.downloading
         reason = card_unavailable_reason(self._vendor)
         self._cards["basicvsrpp"].set_enabled(editable)
+        self._cards["none"].set_enabled(editable)
         ltx_card = self._cards["ltx"]
         ltx_card.set_enabled(editable and reason is None)
         ltx_card.description.configure(
             text=t(reason) if reason else t("model_ltx_description"),
             text_color=Colors.STATUS_WARNING if reason else Colors.STATUS_PENDING,
         )
-        for key in ("ltx_model", "ltx_vae_encoder", "ltx_vae_decoder"):
+        for key in ("ltx_model", "ltx_previous_models", "ltx_vae_encoder", "ltx_vae_decoder"):
             self._widgets[key].configure(state="normal" if editable else "disabled")
         self._new_seed_btn.configure(state="normal" if self._enabled else "disabled")
         locked = trial_only(state)
@@ -377,7 +396,9 @@ class RestorationModelSection:
         """The chosen model, or BasicVSR++ when LTX cannot run; switches to the installed
         precision when only that one is there."""
         state = self._ltx_models.state
-        if self._model.get() != "ltx" or not self.ltx_runs_on_this_pc():
+        if self._model.get() != "ltx":
+            return self._model.get()
+        if not self.ltx_runs_on_this_pc():
             return "basicvsrpp"
         model, fast = self._ltx_model.get_value(), self._fast()
         if not self._trial() and not state.usable(model, fast) and state.installed(model, not fast):
@@ -434,6 +455,7 @@ class RestorationModelSection:
     def apply(self, preset) -> None:
         self._set_seed(preset.ltx_seed)
         self._set_fast(preset.ltx_fast)
+        self._widgets["ltx_previous_models"].set(preset.ltx_previous_models)
         self._widgets["ltx_large_canvas"].set(preset.ltx_large_canvas)
         self._widgets["ltx_trial"].set(preset.ltx_trial)
         self._set_auto_split(preset.ltx_auto_split, preset.ltx_auto_split_percent)
@@ -441,7 +463,7 @@ class RestorationModelSection:
         self._ltx_model.set_value(preset.ltx_model)
         self._widgets["ltx_vae_encoder"].set_value(preset.ltx_vae_encoder)
         self._widgets["ltx_vae_decoder"].set_value(preset.ltx_vae_decoder)
-        self._use_chosen_vaes()
+        self._use_chosen_files()
         self._model.set(preset.restoration_model if preset.restoration_model in _MODELS else "basicvsrpp")
         self._show_model(self._usable_model())
         self._refresh_download()
@@ -452,6 +474,7 @@ class RestorationModelSection:
             "ltx_model": self._widgets["ltx_model"].get_value(),
             "ltx_seed": parse_seed(self._widgets["ltx_seed"].get()),
             "ltx_fast": self._widgets["ltx_fast"].get() == 1,
+            "ltx_previous_models": self._widgets["ltx_previous_models"].get() == 1,
             "ltx_large_canvas": self._widgets["ltx_large_canvas"].get() == 1,
             "ltx_trial": self._widgets["ltx_trial"].get() == 1,
             "ltx_auto_split": self._widgets["ltx_auto_split"].get() == 1,

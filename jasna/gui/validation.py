@@ -3,7 +3,7 @@ from jasna.gui.locales import t
 from jasna.media.media_files import is_image
 from jasna.os_utils import tvai_setup_problems
 from jasna.segments import job_models
-from jasna.session_config import ltx_unsupported_options
+from jasna.session_config import UPSCALE_MAX_HEIGHT, UPSCALE_MIN_HEIGHT, is_valid_upscale_height, ltx_unsupported_options
 
 
 def _uses_ltx(job: JobItem, settings: AppSettings) -> bool:
@@ -29,13 +29,22 @@ def validate_gui_start(settings: AppSettings, jobs: list[JobItem], *, ltx_availa
     except ValueError:
         errors.append(t("error_post_export_command_required"))
 
+    if not is_valid_upscale_height(settings.upscale_height):
+        errors.append(t("error_upscale_height", min=UPSCALE_MIN_HEIGHT, max=UPSCALE_MAX_HEIGHT))
+
     if not ltx_available:
         needs_ltx = [job.filename for job in jobs if _uses_ltx(job, settings)]
         if needs_ltx:
             errors.append(t("error_ltx_ranges_unavailable", files=", ".join(needs_ltx)))
 
+    if settings.restoration_model == "none":
+        with_ranges = [job.filename for job in jobs if job.snapshot_segments()]
+        if with_ranges:
+            errors.append(t("error_ranges_need_restoration_model", files=", ".join(with_ranges)))
+        return errors
+
     ltx_drops_secondary = settings.restoration_model == "ltx" and "secondary_restoration" in ltx_unsupported_options(
-        auto_split=settings.ltx_auto_split,
+        routing=settings.ltx_auto_split,
         secondary_restoration=settings.secondary_restoration,
         denoise_strength=settings.denoise_strength,
     )

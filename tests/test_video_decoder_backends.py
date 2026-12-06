@@ -23,6 +23,8 @@ from factories import (
 
 TEST_CLIP = Path("assets/test_clip1_1080p.mp4")
 
+needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
 
 def _metadata():
     return video_metadata(
@@ -35,7 +37,7 @@ def _reader(
 ) -> module.VideoReader:
     monkeypatch.setattr(module, "vendor_for_device", lambda _device: vendor)
     monkeypatch.setattr(module, "current_stream", lambda _device: None)
-    return module.VideoReader(file, 4, torch.device("cuda:0"), _metadata(), decode_backend=backend)
+    return module.VideoReader(file, 4, torch.device("cuda:0"), _metadata(), decode_backend=backend, deinterlace="off")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -72,7 +74,7 @@ def test_pyav_sw_backend_decodes_on_the_cpu_without_hardware_decoders(monkeypatc
     source = write_dated_source(tmp_path / "source.mp4")
     monkeypatch.setattr(module, "vendor_for_device", lambda _device: vendor)
     monkeypatch.setattr(module, "current_stream", lambda _device: None)
-    reader = module.VideoReader(str(source), 4, torch.device("cuda:0"), _metadata(), decode_backend="pyav-sw")
+    reader = module.VideoReader(str(source), 4, torch.device("cuda:0"), _metadata(), decode_backend="pyav-sw", deinterlace="off")
 
     with caplog.at_level("INFO", logger=module.__name__), reader:
         context = reader._source.video_stream.codec_context
@@ -105,7 +107,7 @@ def test_pyav_source_skips_frames_without_planes(monkeypatch, tmp_path) -> None:
     picture = av.VideoFrame(16, 16, "yuv420p")
     path = str(write_dated_source(tmp_path / "source.mp4"))
     source = module._PyAvFrameSource(
-        path, 4, torch.device("cuda:0"), _metadata(), 1, AcceleratorVendor.NVIDIA, True
+        path, 4, torch.device("cuda:0"), _metadata(), 1, AcceleratorVendor.NVIDIA, True, None
     )
     monkeypatch.setattr(source, "_decode_packet", lambda _packet, errors: ([empty, picture], errors))
     frames = list(source._decoded_frames(None))
@@ -132,6 +134,7 @@ def test_frames_before_the_stream_start_are_dropped_before_the_stride() -> None:
         (Fraction(1, 1000), 0, 4067, 33),
     ],
 )
+@needs_gpu
 def test_vali_seek_starts_decoding_at_or_before_the_span_first_frame(
     time_base, start_pts, keyframe_pts, frame_duration
 ) -> None:
@@ -167,8 +170,9 @@ class _FakeVali:
     class Surface:
         @staticmethod
         def Make(format, width, height, gpu_id):
-            plane = SimpleNamespace(Pitch=width, GpuMem=1 << 20, ElemSize=1)
-            return SimpleNamespace(Planes=[plane])
+            memory = torch.zeros(height * 3 // 2 * width, dtype=torch.uint8, device="cuda:0")
+            plane = SimpleNamespace(Pitch=width, GpuMem=memory.data_ptr(), ElemSize=1)
+            return SimpleNamespace(Planes=[plane], memory=memory)
 
 
 def _install_fake_vali(monkeypatch, script, fmt=None):
@@ -198,9 +202,8 @@ def _install_fake_vali(monkeypatch, script, fmt=None):
         Surface=_FakeVali.Surface,
     )
     monkeypatch.setitem(sys.modules, "python_vali", fake)
-    stream = SimpleNamespace(cuda_stream=0, synchronize=lambda: None, wait_stream=lambda _stream: None)
-    monkeypatch.setattr(module, "_create_blocking_cuda_stream", lambda _device: (None, stream))
-    converter = MagicMock()
+    monkeypatch.setattr(module, "_create_blocking_cuda_stream", lambda device: (None, torch.cuda.Stream(device)))
+    converter = MagicMock(height=16, width=16)
     monkeypatch.setattr(module, "YuvToRgbConverter", MagicMock(return_value=converter))
     return calls, converter
 
@@ -213,9 +216,10 @@ _EOF = (False, _FakeVali.TaskExecInfo.END_OF_STREAM, None, "")
 
 
 def _vali_source(batch_size: int = 2, frame_stride: int = 1, file: str = "input.mp4") -> module._ValiFrameSource:
-    return module._ValiFrameSource(file, batch_size, torch.device("cpu"), _metadata(), frame_stride)
+    return module._ValiFrameSource(file, batch_size, torch.device("cuda:0"), _metadata(), frame_stride, None)
 
 
+@needs_gpu
 def test_vali_source_batches_and_final_partial_batch(monkeypatch) -> None:
     script = [_frame(pts) for pts in (0, 512, 1024, 2048, 4096)] + [_EOF]
     _install_fake_vali(monkeypatch, script)
@@ -229,29 +233,33 @@ def test_vali_source_batches_and_final_partial_batch(monkeypatch) -> None:
     ]
 
 
+@needs_gpu
 def test_vali_source_drops_the_lead_in_before_the_stream_start(monkeypatch) -> None:
     script = [_frame(pts) for pts in (-1024, -512, 0, 512, 1024)] + [_EOF]
     _calls, converter = _install_fake_vali(monkeypatch, script)
     source = _vali_source(batch_size=4, frame_stride=2)
     batches = list(source.frames(None))
     assert [pts for _batch, pts in batches] == [[0, 1024]]
-    assert converter.convert_surface_into.call_count == 2
+    assert converter.convert_into.call_count == 2
 
 
+@needs_gpu
 def test_vali_source_tolerates_sleeping_disk_on_open(monkeypatch) -> None:
     _install_fake_vali(monkeypatch, [_EOF])
     assert int(_vali_source().decoder.opts["timeout"]) >= 30_000
 
 
+@needs_gpu
 def test_vali_source_frame_stride_skips_conversion(monkeypatch) -> None:
     script = [_frame(pts) for pts in (0, 1, 2, 3, 4, 5)] + [_EOF]
     _calls, converter = _install_fake_vali(monkeypatch, script)
     source = _vali_source(batch_size=4, frame_stride=2)
     batches = list(source.frames(None))
     assert [pts for _batch, pts in batches] == [[0, 2, 4]]
-    assert converter.convert_surface_into.call_count == 3
+    assert converter.convert_into.call_count == 3
 
 
+@needs_gpu
 def test_vali_source_logs_recovered_corruption(monkeypatch, caplog) -> None:
     script = [_frame(0), _frame(512, "recovered after 1 corrupt packet(s)"), _EOF]
     _install_fake_vali(monkeypatch, script)
@@ -262,17 +270,20 @@ def test_vali_source_logs_recovered_corruption(monkeypatch, caplog) -> None:
     assert "Recovered video corruption" in caplog.text
 
 
-def test_vali_source_raises_on_hard_decode_failure(monkeypatch) -> None:
+@needs_gpu
+def test_vali_source_hard_decode_failure_names_where_it_happened(monkeypatch) -> None:
     script = [
         _frame(0),
+        _frame(30 * 3723),
         (False, _FakeVali.TaskExecInfo.FAIL, None, "too many consecutive corrupt packets"),
     ]
     _install_fake_vali(monkeypatch, script)
     source = _vali_source(batch_size=4)
-    with pytest.raises(module.VideoDecodeError, match="too many consecutive corrupt packets"):
+    with pytest.raises(module.VideoDecodeError, match="near 01:02:03.*too many consecutive corrupt packets"):
         list(source.frames(None))
 
 
+@needs_gpu
 def test_vali_source_reads_a_seek_to_the_start_from_its_first_frame(monkeypatch) -> None:
     # VALI's own seek to 0 jumps to the next keyframe when the first one lies before
     # the stream start (an MP4 cut mid-GOP).
@@ -284,6 +295,7 @@ def test_vali_source_reads_a_seek_to_the_start_from_its_first_frame(monkeypatch)
     assert calls == [None, None, None]
 
 
+@needs_gpu
 def test_vali_source_seek_discards_smoke_frame(monkeypatch, tmp_path) -> None:
     script = [_frame(0), _frame(30720), _frame(31232), _EOF]
     calls, _converter = _install_fake_vali(monkeypatch, script)
@@ -295,6 +307,7 @@ def test_vali_source_seek_discards_smoke_frame(monkeypatch, tmp_path) -> None:
     assert calls[2] is None
 
 
+@needs_gpu
 def test_vali_source_rejects_unsupported_surface_format(monkeypatch) -> None:
     script = [_frame(0), _EOF]
     _install_fake_vali(monkeypatch, script, fmt=_FakeVali.PixelFormat.P12)
@@ -322,7 +335,8 @@ def test_vali_backend_matches_pyav_hw_output() -> None:
 
     def first_batch(backend):
         with module.VideoReader(
-            str(TEST_CLIP), batch_size=4, device=device, metadata=metadata, decode_backend=backend
+            str(TEST_CLIP), batch_size=4, device=device, metadata=metadata, decode_backend=backend,
+            deinterlace="off",
         ) as reader:
             batch, pts = next(reader.frames())
             return batch.clone(), pts
@@ -350,7 +364,7 @@ def test_vali_keeps_frame_order_of_reordered_h264(tmp_path, write_source) -> Non
     device = torch.device("cuda", 0)
 
     def frame_levels(backend):
-        with module.VideoReader(path, batch_size=8, device=device, metadata=metadata, decode_backend=backend) as reader:
+        with module.VideoReader(path, batch_size=8, device=device, metadata=metadata, decode_backend=backend, deinterlace="off") as reader:
             return torch.cat([batch.float().mean(dim=(1, 2, 3)) for batch, _pts in reader.frames()]).cpu()
 
     vali_levels = frame_levels("vali")
@@ -359,6 +373,7 @@ def test_vali_keeps_frame_order_of_reordered_h264(tmp_path, write_source) -> Non
     torch.testing.assert_close(vali_levels, software_levels, atol=2, rtol=0)
 
 
+@needs_gpu
 def test_vali_source_seek_with_stride_reanchors_at_seek(monkeypatch, tmp_path) -> None:
     script = [_frame(0)] + [_frame(pts) for pts in (30720, 31232, 31744, 32256)] + [_EOF]
     _install_fake_vali(monkeypatch, script)
@@ -379,7 +394,8 @@ def test_batch_written_after_queued_work_of_a_non_default_consumer_stream(backen
     device = torch.device("cuda", 0)
     with (
         module.VideoReader(
-            str(TEST_CLIP), batch_size=4, device=device, metadata=metadata, decode_backend=backend
+            str(TEST_CLIP), batch_size=4, device=device, metadata=metadata, decode_backend=backend,
+            deinterlace="off",
         ) as reader,
         closing(reader.frames()) as frames,
     ):
@@ -390,7 +406,8 @@ def test_batch_written_after_queued_work_of_a_non_default_consumer_stream(backen
     with (
         torch.cuda.stream(consumer),
         module.VideoReader(
-            str(TEST_CLIP), batch_size=4, device=device, metadata=metadata, decode_backend=backend
+            str(TEST_CLIP), batch_size=4, device=device, metadata=metadata, decode_backend=backend,
+            deinterlace="off",
         ) as reader,
         closing(reader.frames()) as frames,
     ):

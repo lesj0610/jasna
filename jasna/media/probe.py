@@ -1,19 +1,34 @@
 """Video stream metadata read through ffprobe."""
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import subprocess
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from jasna.os_utils import resolve_executable, subprocess_no_window_kwargs
+from jasna.session_config import DeinterlaceName
 
 if TYPE_CHECKING:
     from av.video.reformatter import Colorspace as AvColorspace, ColorRange as AvColorRange
 
 logger = logging.getLogger(__name__)
+
+FieldOrder = Literal["tff", "bff"]
+
+_SAMPLE_POINTS = (0.0, 0.25, 0.5, 0.75)
+_FIELD_ORDER_SAMPLE_FRAMES = 24
+_COMBED_SHARE = 0.3
+_DEINTERLACE_HELPS_SHARE = 0.25
+_COMB_RATIO_DROP = 0.05
+# Columns of the picture centre the combing test reads; enough texture, a fraction of the work.
+_COMB_SAMPLE_WIDTH = 640
+# Interlaced formats end at 1080i, so taller videos skip the picture check.
+_INTERLACED_MAX_HEIGHT = 1088
 
 
 class UnsupportedVideoError(Exception):
@@ -45,6 +60,23 @@ class VideoMetadata:
     stereo_layout: str = ""
     spherical_projection: str = ""
     video_bitrate: int = 0
+    interlaced_field_order: FieldOrder | None = None
+    field_rate: bool = False
+    """Each field of the interlaced picture is a frame of its own (double-rate deinterlacing):
+    ``time_base`` is half the file's, so ``start_pts``, the frame rates and ``num_frames`` count
+    fields. The ``coded_*`` properties give the file's own values."""
+
+    @property
+    def coded_time_base(self) -> Fraction:
+        return self.time_base * 2 if self.field_rate else self.time_base
+
+    @property
+    def coded_start_pts(self) -> int:
+        return self.start_pts // 2 if self.field_rate else self.start_pts
+
+    @property
+    def coded_num_frames(self) -> int:
+        return self.num_frames // 2 if self.field_rate else self.num_frames
 
     @property
     def mean_fps(self) -> float:
@@ -158,6 +190,88 @@ def _video_packet_count(path: str) -> int:
     return int(json_output["streams"][0]["nb_read_packets"])
 
 
+def _comb_ratio(luma) -> float:
+    """How much rows differ from their neighbour against rows two apart: about 0.65 on
+    progressive pictures, higher where the two fields of a frame disagree."""
+    neighbour = (luma[1:-1] - luma[:-2]).abs().float().mean()
+    two_apart = (luma[2:] - luma[:-2]).abs().float().mean()
+    return float(neighbour / two_apart.clamp_min(1e-3))
+
+
+def sampled_frames(
+    container, stream, start_pts: int, time_base: Fraction, duration: float, count: int
+) -> Iterator[list]:
+    """Up to ``count`` decoded frames from each of four points of the video, each run starting at
+    the keyframe shown at or before its point. A point whose frames fail to decode (a damaged
+    packet) is left out."""
+    import av
+
+    from jasna.media.container_utils import keyframe_seek_pts
+
+    for fraction in _SAMPLE_POINTS:
+        target_pts = start_pts + int(duration * fraction / time_base)
+        container.seek(keyframe_seek_pts(container, stream, target_pts), stream=stream, backward=True)
+        try:
+            frames = list(itertools.islice(container.decode(stream), count))
+        except av.InvalidDataError as error:
+            logger.debug("Skipped a damaged sample point of %s: %s", container.name, error)
+            continue
+        yield frames
+
+
+def combed_field_order(path: str, start_pts: int, time_base: Fraction, duration: float) -> FieldOrder | None:
+    """The field order of a video whose picture is interlaced, or None when it is progressive.
+
+    Containers and frame flags call progressive video interlaced and the other way round, so
+    the picture decides, a few frames at four points of the video. It counts as interlaced when
+    FFmpeg's ``idet`` votes at least ``_COMBED_SHARE`` of the frames it decides on interlaced and
+    deinterlacing visibly removes combing from at least ``_DEINTERLACE_HELPS_SHARE`` of the
+    frames. ``idet`` alone also votes for smooth moving gradients; the second test rejects them.
+    The order is ``idet``'s majority."""
+    import av
+    import torch
+
+    from jasna.media.container_utils import idle_decoder_threads
+    from jasna.media.deinterlace import bwdif_plane
+
+    votes = {"tff": 0, "bff": 0, "progressive": 0, "undetermined": 0}
+    helped = judged = 0
+    with av.open(path, metadata_errors="replace") as container:
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        try:
+            for frames in sampled_frames(container, stream, start_pts, time_base, duration, _FIELD_ORDER_SAMPLE_FRAMES):
+                graph = av.filter.Graph()
+                source = graph.add_buffer(template=stream)
+                idet = graph.add("idet")
+                sink = graph.add("buffersink")
+                source.link_to(idet)
+                idet.link_to(sink)
+                graph.configure()
+                lumas = []
+                for frame in frames:
+                    graph.push(frame)
+                    while True:
+                        try:
+                            votes[graph.pull().metadata["lavfi.idet.single.current_frame"]] += 1
+                        except (av.BlockingIOError, av.EOFError):
+                            break
+                    luma = torch.from_numpy(frame.to_ndarray(format="gray")).to(torch.int32)
+                    left = max(0, (luma.shape[1] - _COMB_SAMPLE_WIDTH) // 2)
+                    lumas.append(luma[:, left:left + _COMB_SAMPLE_WIDTH])
+                for index in range(1, len(lumas) - 1):
+                    rebuilt = bwdif_plane(lumas[index - 1], lumas[index], lumas[index + 1], 0, False, False, 255, 1)
+                    helped += _comb_ratio(lumas[index]) - _comb_ratio(rebuilt) > _COMB_RATIO_DROP
+                    judged += 1
+        finally:
+            idle_decoder_threads(stream.codec_context)
+    combed = votes["tff"] + votes["bff"]
+    decided = combed + votes["progressive"]
+    if not decided or combed < _COMBED_SHARE * decided or helped < _DEINTERLACE_HELPS_SHARE * judged:
+        return None
+    return "tff" if votes["tff"] >= votes["bff"] else "bff"
+
+
 def get_video_meta_data(path: str) -> VideoMetadata:
     from av.video.reformatter import Colorspace as AvColorspace, ColorRange as AvColorRange
     json_output = _ffprobe_video_json(path, "-show_streams", "-show_format")
@@ -222,3 +336,29 @@ def get_video_meta_data(path: str) -> VideoMetadata:
         video_bitrate=parse_video_bitrate(json_video_stream, json_video_format),
     )
     return metadata
+
+
+def restoration_metadata(path: str, deinterlace: DeinterlaceName) -> VideoMetadata:
+    """The probe result a restoration job reads the video with: with deinterlacing on, it also
+    says whether the picture is interlaced, which takes a second or two of decoding. With
+    ``double`` an interlaced video counts in fields (``VideoMetadata.field_rate``)."""
+    metadata = get_video_meta_data(path)
+    if deinterlace == "off" or metadata.video_height > _INTERLACED_MAX_HEIGHT:
+        return metadata
+    field_order = combed_field_order(path, metadata.start_pts, metadata.time_base, metadata.duration)
+    metadata = replace(metadata, interlaced_field_order=field_order)
+    return field_rate_metadata(metadata) if deinterlace == "double" and field_order is not None else metadata
+
+
+def field_rate_metadata(metadata: VideoMetadata) -> VideoMetadata:
+    """``metadata`` of an interlaced video counted in fields, one frame each."""
+    return replace(
+        metadata,
+        field_rate=True,
+        time_base=metadata.time_base / 2,
+        start_pts=metadata.start_pts * 2,
+        video_fps=metadata.video_fps * 2,
+        average_fps=metadata.average_fps * 2,
+        video_fps_exact=metadata.video_fps_exact * 2,
+        num_frames=metadata.num_frames * 2,
+    )

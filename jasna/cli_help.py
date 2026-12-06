@@ -1,6 +1,6 @@
 """CLI argument help strings for jasna.cli_parser.build_parser, keyed by argparse dest."""
 
-from jasna.session_config import DEFAULT_CODEC
+from jasna.session_config import DEFAULT_CODEC, UPSCALE_MAX_HEIGHT, UPSCALE_MIN_HEIGHT
 
 CLI_HELP: dict[str, str] = {
     "license_code": (
@@ -12,22 +12,27 @@ CLI_HELP: dict[str, str] = {
         "computer that is not activated yet."
     ),
     "online": "With --license-code or JASNA_LICENSE_CODE: check the license online instead of working offline. Use it on rented or shared PCs, where an offline activation would keep one of your 3 devices.",
+    "update": (
+        "Check for a new Jasna version now and download it. The update finishes when Jasna closes. "
+        "When this version can't be updated, it shows the download page instead."
+    ),
     "activation_status": "Show whether Jasna is activated and how many of your devices are in use, then exit.",
     "restoration_model_name": (
         "Restoration model for video: basicvsrpp (fast), ltx-basic (Basic Quality LTX: about 1.7x faster than ltx, "
         "slightly softer), ltx (Standard Quality LTX: more detail, much slower; "
         "NVIDIA RTX or AMD Radeon RX 7000/9000; recommended), ltx-4step (Good Quality: a bit more detail, about 1.5x slower than ltx), "
-        "ltx-8step (High Quality: more detail, about 2.5x slower than ltx) or ltx-undistilled (Top Quality: "
-        "slightly better, about 5x slower than ltx). LTX doesn't "
-        "support streaming; secondary restoration and denoise work only on the "
-        "BasicVSR++ parts of --ltx-auto-split. A missing "
+        "ltx-8step (High Quality: more detail, about 2.5x slower than ltx), ltx-undistilled (Top Quality: "
+        "slightly better, about 5x slower than ltx) or none (restores no mosaics, only improves the whole video: "
+        "use it with --frame-generation, --upscale, --lut or --sharpen). LTX doesn't "
+        "support streaming; of the secondary restorations it supports only rtx-super-res, and denoise works only "
+        "on the small mosaics of --ltx-auto-split. A missing "
         "LTX model is offered for download. (default: %(default)s)"
     ),
     "frame_generation": (
         "2x: double the frame rate with NVIDIA RTX Video Frame Generation for smoother motion. "
         "Needs an RTX 40-series or newer GPU. Audio and length stay the same. "
-        "Restores the whole video, so it can't be combined with --segments, --ltx-auto-split or --stream. "
-        "With --retarget-high-fps, 60 FPS is halved first and then doubled back. "
+        "Restores the whole video, so it can't be combined with --segments or --stream. "
+        "When 60 FPS is reduced to 30 FPS (--retarget-high-fps), it is doubled back to 60. "
         "(default: %(default)s)"
     ),
     "upscale": (
@@ -37,12 +42,13 @@ CLI_HELP: dict[str, str] = {
         "NVIDIA and AMD. rtx-super-res: NVIDIA RTX Video Super Resolution, very fast, NVIDIA only. "
         "dlss5: NVIDIA DLSS 5, reworks lighting and surfaces while it upscales, slow, Windows with an RTX 40 or 50 GPU "
         "only (RTX 30 works but is very slow); Jasna offers to download the unofficial DLSS 5 runtime (467 MB) the first time. "
-        "Restores the whole video, so it can't be combined with --segments, --ltx-auto-split or --stream. "
+        "Restores the whole video, so it can't be combined with --segments or --stream. "
         "(default: %(default)s)"
     ),
     "upscale_height": (
-        "Output height for --upscale; the width keeps the aspect ratio. Videos already this tall are not "
-        "upscaled. (default: %(default)s)"
+        f"Output height for --upscale, any even number from {UPSCALE_MIN_HEIGHT} to {UPSCALE_MAX_HEIGHT}; "
+        "the width keeps the aspect ratio. "
+        "Videos already this tall are not upscaled. (default: %(default)s)"
     ),
     "upscale_strength": (
         "How much of the AI upscale to keep, 0-1. Lower mixes in a plain resize for a softer, more natural "
@@ -66,16 +72,19 @@ CLI_HELP: dict[str, str] = {
         "ltx: about 1.4x faster, slightly less detail. RTX 50-series (Blackwell) only; needs the "
         "fast model file. (default: %(default)s)"
     ),
+    "ltx_previous_models": (
+        "ltx, ltx-4step: use the 2-step and 4-step models from Jasna 0.12 instead of the current ones, "
+        "if you prefer their look. (default: %(default)s)"
+    ),
     "ltx_trial": (
         "ltx: test the speed without the model files. Output is not restored. "
         "(default: %(default)s)"
     ),
     "ltx_auto_split": (
-        "ltx: restore only mosaics at least PERCENT of the video height with LTX and smaller "
-        "ones with BasicVSR++ (12 is a good start). Finds the mosaics in each video first and "
-        "copies the rest unchanged, keeping the video's own codec (--cq and --encoder-settings apply "
-        "only when that is --codec). Works on folders; a video "
-        "that can't be split is restored whole with LTX."
+        "ltx: restore mosaics smaller than PERCENT of the video height with the faster BasicVSR++ and "
+        "only bigger ones with LTX (10 is a good start). Each mosaic is judged by its biggest size while it "
+        "is on screen. 0 restores every mosaic with LTX. --denoise applies to the small ones; secondary "
+        "restoration does not. (default: %(default)s)"
     ),
     "ltx_large_canvas": (
         "ltx: restore large mosaics at 768 px instead of 512 px. More detail; most videos have some, "
@@ -99,7 +108,7 @@ CLI_HELP: dict[str, str] = {
     "max_clip_size": "Frames restored together. Bigger is steadier and faster but uses more VRAM; use the biggest that fits. (default: %(default)s)",
     "temporal_overlap": "Frames shared between neighboring clips, to hide flicker where they meet. 8-20 is a good range; must be less than half of --max-clip-size. (default: %(default)s)",
     "denoise": "Spatial denoising strength applied to restored crops. Reduces noise artifacts. (default: %(default)s)",
-    "secondary_restoration": "Optional second pass that makes restored areas sharper. UNet 4x works on NVIDIA and AMD and needs activation; TVAI and RTX Super Res require NVIDIA. With LTX only RTX Super Res works (others need --ltx-auto-split); it sharpens large mosaics. (default: %(default)s)",
+    "secondary_restoration": "Optional second pass that makes restored areas sharper. UNet 4x works on NVIDIA and AMD and needs activation; TVAI and RTX Super Res require NVIDIA. With LTX only RTX Super Res works; it sharpens large mosaics. (default: %(default)s)",
     "vr_mode": (
         "VR180 video: auto turns on by itself for side-by-side and top/bottom VR videos; off "
         "treats every video as normal; sbs treats every video as side-by-side VR; sbs-fisheye "
@@ -115,10 +124,20 @@ CLI_HELP: dict[str, str] = {
     "max_detection_gap": "Fill detection dropouts up to N frames when the mosaic reappears at the same spot. 0 disables (default: %(default)s). LTX always fills dropouts of up to 3 frames; values above 3 apply to LTX too",
     "min_detection_duration": "Drop detections shorter than N frames as false positives. 0 disables (default: %(default)s)",
     "scene_detection": "Detect hard scene cuts and end all tracked mosaic clips at the cut, so no clip spans two different shots. (default: %(default)s)",
-    "codec": f"Offline output video codec (HLS streaming always uses H.264). Default: {DEFAULT_CODEC}",
+    "codec": (
+        "Offline output video codec (HLS streaming always uses H.264). ffv1 is lossless with very big "
+        "files, encoded on the CPU, for .mkv or .mp4 output. prores is ProRes 422 HQ for video editors, "
+        f"large files, encoded on the CPU, for .mov or .mkv output. Default: {DEFAULT_CODEC}"
+    ),
     "cq": (
         "Video quality (CQ). Lower is better quality and bigger files. NVIDIA defaults: "
-        "H.264 25, HEVC 28, AV1 35; AMD defaults: H.264 24, HEVC 25, AV1 16."
+        "H.264 25, HEVC 28, AV1 35; AMD defaults: H.264 24, HEVC 25, AV1 16; "
+        "CPU encoder (CRF): H.264 20, HEVC 22, AV1 30."
+    ),
+    "video_encoder": (
+        "gpu encodes on the graphics card and switches to the CPU when the card cannot encode the "
+        "codec; cpu always encodes on the CPU (x264, x265, SVT-AV1): slower, works everywhere. "
+        "With cpu, --segments re-encodes the whole video. (default: %(default)s)"
     ),
     "encoder_settings": 'Advanced encoder settings, as a JSON object or comma-separated key=value pairs (e.g. {"rc-lookahead":32} or rc-lookahead=32,bf=4)',
     "post_export_action": (
@@ -131,12 +150,17 @@ CLI_HELP: dict[str, str] = {
     ),
     "benchmark": 'Run benchmarks instead of processing video',
     "input": 'Path to input video, image, or folder',
-    "output": 'Path to output file, or output folder when --input is a folder',
+    "output": 'Path to output file, output folder when --input is a folder, or - for Y4M video on stdout',
     "output_pattern": (
         'Filename template for folder input, matching the GUI pattern behavior. Use {original} for the input '
         'stem. Default: {original}_out with each input extension. Images keep their source extension; videos '
         'use the template extension when provided.'
     ),
+    "scan_output": (
+        "Only find the mosaics and write where they are to this JSON file; nothing is restored. "
+        "With a folder as --input, a folder that gets one <video name>.scan.json per video."
+    ),
+    "device": "GPU to use, e.g. cuda:1. On NVIDIA, Jasna hides the other cards from everything it runs.",
     "working_directory": (
         "Directory for temporary files created while assembling segment output (default: the output video's "
         'directory)'
@@ -173,6 +197,10 @@ CLI_HELP: dict[str, str] = {
         'Enable HLS streaming mode (no file output). Serves processed video via HTTP for playback in '
         'VLC/browser.'
     ),
+    "stream_host": (
+        'Address the streaming server listens on. 0.0.0.0 lets other devices on your network open the player; '
+        '127.0.0.1 allows only this PC (default: %(default)s)'
+    ),
     "stream_port": 'HTTP port for HLS streaming server (default: %(default)s)',
     "stream_segment_duration": 'HLS segment duration in seconds (default: %(default)s)',
     "no_browser": 'Do not open a browser window when starting streaming mode.',
@@ -181,9 +209,17 @@ CLI_HELP: dict[str, str] = {
         'Sharpen the picture on GPU before encoding, from 0 (off) to 1 (strongest). Matches the ffmpeg cas '
         'filter.'
     ),
+    "deinterlace": (
+        'Remove the comb lines of interlaced video (old TV, camcorder and DVD recordings) while reading it. '
+        'Only interlaced videos are changed. Use fast to turn it on; double also makes a frame of each field, '
+        'for smoother motion at twice the frame rate, and takes about twice as long. Interlaced videos cannot be '
+        'restored in parts with --segments. (default: %(default)s)'
+    ),
     "retarget_high_fps": (
-        'For offline exports, map 60 fps to 30 fps and 59.94 fps to 29.97 fps by processing every second '
-        'frame. Other source rates are unchanged.'
+        'Restore 60 fps video at 30 fps (59.94 at 29.97) by keeping every second frame, which takes about '
+        'half as long. Other rates are unchanged. auto: only with LTX; on: every model; off: keep the full '
+        'rate. With --segments, auto keeps the full rate and on is not allowed. '
+        'Not with --stream. (default: %(default)s)'
     ),
     "fmp4": (
         'Write .mp4/.mov output as fragmented MP4, so the file can be played while processing runs and stays '

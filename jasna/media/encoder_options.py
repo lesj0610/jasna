@@ -1,4 +1,4 @@
-"""Which NVENC/AMF encoder and FFmpeg options an output gets: per-codec defaults, user
+"""Which NVENC/AMF/CPU encoder and FFmpeg options an output gets: per-codec defaults, user
 overrides, the source-tied bitrate ceiling and NVENC VRAM estimates."""
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from jasna.accelerator import AcceleratorVendor
-from jasna.media.encoder_settings import cq_controls, encoder_cq_spec, validate_encoder_settings
+from jasna.media.encoder_settings import FIXED_QUALITY_CODECS, cq_controls, encoder_cq_spec, validate_encoder_settings
 from jasna.media.probe import VideoMetadata
 
 logger = logging.getLogger(__name__)
@@ -122,6 +122,32 @@ AMF_ENCODER_SPECS: dict[str, EncoderSpec] = _encoder_specs("amf", {
     "av1": _amf_default_options("av1", aq_mode="none", profile="main", bitdepth="10"),
 })
 
+_CPU_CRF_DEFAULTS = {codec: str(encoder_cq_spec(codec, AcceleratorVendor.CPU).default) for codec in _FRAME_FORMATS}
+
+# The frame formats above are what Jasna hands over; PyAV converts them to the
+# planar formats these encoders take.
+CPU_ENCODER_SPECS: dict[str, EncoderSpec] = {
+    "hevc": EncoderSpec("libx265", _FRAME_FORMATS["hevc"], MappingProxyType({
+        "preset": "medium", "crf": _CPU_CRF_DEFAULTS["hevc"], "profile": "main10", "x265-params": "log-level=error",
+    })),
+    "h264": EncoderSpec("libx264", _FRAME_FORMATS["h264"], MappingProxyType({
+        "preset": "medium", "crf": _CPU_CRF_DEFAULTS["h264"], "profile": "high",
+    })),
+    "av1": EncoderSpec("libsvtav1", _FRAME_FORMATS["av1"], MappingProxyType({
+        "preset": "8", "crf": _CPU_CRF_DEFAULTS["av1"],
+    })),
+    # 8-bit 4:2:0, every frame a keyframe, so editors can cut it anywhere.
+    "ffv1": EncoderSpec("ffv1", "nv12", MappingProxyType({"level": "3", "slicecrc": "1", "g": "1"})),
+    # 10-bit 4:2:2 (``video_encoder.encoder_pix_fmt``); frame threads encode 4x faster than slice threads.
+    "prores": EncoderSpec("prores_ks", "p010le", MappingProxyType({"profile": "hq", "thread_type": "frame"})),
+}
+
+SPECS_BY_ENCODER_VENDOR = {
+    AcceleratorVendor.NVIDIA: ENCODER_SPECS,
+    AcceleratorVendor.AMD: AMF_ENCODER_SPECS,
+    AcceleratorVendor.CPU: CPU_ENCODER_SPECS,
+}
+
 NVENC_MAX_SURFACES = 64
 LARGE_FRAME_PIXELS = 4096 * 2160
 """Frames above DCI 4K get a shorter default NVENC lookahead: at 8K, rc-lookahead 32 holds 22
@@ -184,8 +210,8 @@ def source_bitrate_cap_options(
     vendor: AcceleratorVendor,
     frame_generation: bool,
 ) -> dict[str, str]:
-    """With ``frame_generation`` the output has twice the frames, so the ceiling doubles to
-    keep each frame's share of it."""
+    """With ``frame_generation`` or a field-rate (double-rate deinterlaced) source the output has
+    twice the frames per source frame, so the ceiling doubles for each to keep every frame's share."""
     if metadata.video_bitrate <= 0:
         logger.warning(
             "No source bitrate for %s; encoding without a source-tied bitrate ceiling",
@@ -198,7 +224,8 @@ def source_bitrate_cap_options(
         factor = SOURCE_BITRATE_CAP_FACTORS.get(
             metadata.codec_name.lower(), DEFAULT_SOURCE_BITRATE_CAP_FACTOR
         )
-    maxrate = int(metadata.video_bitrate * factor * (2 if frame_generation else 1))
+    frames_per_source_frame = (2 if frame_generation else 1) * (2 if metadata.field_rate else 1)
+    maxrate = int(metadata.video_bitrate * factor * frames_per_source_frame)
     return {
         "maxrate": str(maxrate),
         "bufsize": str(maxrate * SOURCE_BITRATE_CAP_BUFFER_RATIO),
@@ -293,7 +320,7 @@ def resolve_encoder_options(
     frame_generation: bool = False,
 ) -> tuple[EncoderSpec, dict[str, str]]:
     """Pick the encoder spec and the final FFmpeg options for one output."""
-    specs = AMF_ENCODER_SPECS if vendor is AcceleratorVendor.AMD else ENCODER_SPECS
+    specs = SPECS_BY_ENCODER_VENDOR[vendor]
     if codec not in specs:
         raise ValueError(f"Unsupported codec: {codec}")
     spec = specs[codec]
@@ -317,13 +344,19 @@ def resolve_encoder_options(
             overrides["spatial_aq"] = overrides.pop("spatial-aq")
         if vendor is AcceleratorVendor.AMD:
             _normalize_amf_cq(codec, overrides, encoder_options, ten_bit=spec.ten_bit)
+        elif vendor is AcceleratorVendor.CPU:
+            if "cq" in overrides:
+                overrides["crf"] = overrides.pop("cq")
+            if "x265-params" in overrides and "x265-params" in encoder_options:
+                # x265 applies its params in order, so the user's win over the defaults they share.
+                overrides["x265-params"] = f"{encoder_options['x265-params']}:{overrides['x265-params']}"
         else:
             _drop_unsupported_nvenc_overrides(codec, overrides, encoder_options)
     uses_amf_cqp = (
         vendor is AcceleratorVendor.AMD
         and overrides.get("rc", encoder_options["rc"]) in {"cqp", "0"}
     )
-    if "maxrate" not in overrides and not uses_amf_cqp:
+    if "maxrate" not in overrides and not uses_amf_cqp and codec not in FIXED_QUALITY_CODECS:
         encoder_options.update(
             source_bitrate_cap_options(metadata, output_codec=codec, vendor=vendor, frame_generation=frame_generation)
         )

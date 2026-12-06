@@ -9,7 +9,7 @@ from jasna.session_config import SessionConfig
 def ensure_ltx_model(config: SessionConfig, segments) -> None:
     """Offer to download the selected LTX model when the job needs it and it is missing.
     Without a terminal to ask in, fail with what to download instead of waiting."""
-    from jasna.ltx.downloads import download_files, download_size_text
+    from jasna.ltx.downloads import download_files, download_size_text, ltx_sources, mirror_preferred
     from jasna.ltx.model_files import LTX_TRIAL_NOTICE, missing_downloads
 
     from jasna.segments import job_models
@@ -29,6 +29,7 @@ def ensure_ltx_model(config: SessionConfig, segments) -> None:
         directory,
         config.ltx_model,
         fast=config.ltx_fast,
+        previous=config.ltx_previous_models,
         encoder=config.ltx_vae_encoder,
         decoder=config.ltx_vae_decoder,
     )
@@ -59,10 +60,10 @@ def ensure_ltx_model(config: SessionConfig, segments) -> None:
         sys.exit(f"Error: {message}")
     from tqdm import tqdm
 
-    from jasna.user_settings import user_language
-
     with tqdm(total=sum(file.size_bytes for file in missing), unit="B", unit_scale=True, desc="LTX download") as bar:
-        download_files(directory, missing, lambda done, total: bar.update(done - bar.n), mirror_first=user_language() == "zh")
+        download_files(
+            directory, missing, lambda done, total: bar.update(done - bar.n), sources=ltx_sources(mirror_preferred())
+        )
 
 
 def ensure_dlss5_runtime(config: SessionConfig) -> None:

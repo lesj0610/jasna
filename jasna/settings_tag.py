@@ -14,8 +14,9 @@ from typing import TYPE_CHECKING
 
 from jasna import __version__
 from jasna.ltx.model_files import LTX_MODEL_BRANCH, resolved_vaes
+from jasna.media.frame_rate import FrameRateRetarget
 from jasna.segments import SegmentRange
-from jasna.session_config import RestorationModelName, SessionConfig
+from jasna.session_config import DeinterlaceName, RestorationModelName, SessionConfig
 
 if TYPE_CHECKING:
     from jasna.vr180 import VrModeResolution
@@ -88,21 +89,23 @@ def job_settings(
     vr: VrModeResolution,
     ltx_weights: str | None,
     ltx_large_canvas: bool | None,
+    frame_rate: FrameRateRetarget,
+    deinterlace: DeinterlaceName,
 ) -> dict[str, object]:
     """Everything that shapes the restored picture, except the encoder options, which
     ``settings_comment`` adds. ``segments`` carry their resolved restorations;
-    ``ltx_large_canvas`` is the 768 px decision the run made, not the request."""
-    settings: dict[str, object] = {
-        "jasna": __version__,
-        "schema": SETTINGS_TAG_SCHEMA,
-        "detection": {
+    ``ltx_large_canvas``, ``frame_rate`` and ``deinterlace`` are what the run did, not the request."""
+    settings: dict[str, object] = {"jasna": __version__, "schema": SETTINGS_TAG_SCHEMA}
+    if models == {"none"}:
+        settings["restoration"] = "none"
+    else:
+        settings["detection"] = {
             "model": config.detection_model_name,
             "threshold": config.detection_score_threshold,
             "max_gap": config.max_detection_gap,
             "min_duration": config.min_detection_duration,
             "scene_cuts": config.scene_detection,
-        },
-    }
+        }
     if "basicvsrpp" in models:
         from jasna.accelerator import is_amd_device
 
@@ -135,16 +138,21 @@ def job_settings(
             ltx["super_res"] = _rtx_settings(config)
         if config.ltx_trial:
             ltx["trial"] = True
+        if config.ltx_auto_split_percent is not None:
+            ltx["basicvsrpp_below"] = {
+                "percent": config.ltx_auto_split_percent,
+                "model": config.model_path("basicvsrpp").name,
+                "denoise": config.denoise_strength,
+            }
         settings["ltx"] = ltx
-    if config.restoration_model_name == "ltx" and config.ltx_auto_split_percent is not None:
-        settings["auto_split_percent"] = config.ltx_auto_split_percent
     if segments:
         settings["segments"] = _segments_summary(segments)
     settings["output"] = {
         "codec": config.codec,
+        "deinterlace": deinterlace,
         "lut": Path(config.lut_path).name if config.lut_path else None,
         "sharpen": config.sharpen_strength,
-        "retarget_high_fps": config.retarget_high_fps,
+        "retarget_high_fps": frame_rate.active,
         "frame_generation": config.frame_generation,
         "upscale": _upscale_settings(config),
     }

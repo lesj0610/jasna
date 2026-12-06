@@ -52,12 +52,17 @@ def test_video_session_key_includes_active_secondary_knobs() -> None:
 
 def test_video_session_config_maps_ltx_settings() -> None:
     config = gui_session_config(
-        replace(AppSettings(), restoration_model="ltx", ltx_seed=7, ltx_fast=True, ltx_large_canvas=True)
+        replace(
+            AppSettings(), restoration_model="ltx", ltx_seed=7, ltx_fast=True, ltx_large_canvas=True,
+            ltx_previous_models=True,
+        )
     )
 
     assert config.restoration_model_name == "ltx"
     assert config.restoration_model_path == GUI_WEIGHTS_DIR / "ltx-restore"
-    assert (config.ltx_seed, config.ltx_fast, config.ltx_large_canvas) == (7, True, True)
+    assert (config.ltx_seed, config.ltx_fast, config.ltx_large_canvas, config.ltx_previous_models) == (
+        7, True, True, True
+    )
     assert config.ltx_window_hop == 104
 
 
@@ -67,10 +72,11 @@ def test_video_session_config_maps_more_ltx_overlap_to_a_shorter_window_hop() ->
     assert config.ltx_window_hop == 88
 
 
-def test_video_session_config_keeps_standard_extras_only_for_ltx_auto_split() -> None:
+def test_video_session_config_keeps_only_denoise_for_ltx_routing() -> None:
     settings = replace(
         AppSettings(),
         restoration_model="ltx",
+        ltx_auto_split=False,
         secondary_restoration="tvai",
         tvai_denoise=True,
         denoise_strength="high",
@@ -81,10 +87,26 @@ def test_video_session_config_keeps_standard_extras_only_for_ltx_auto_split() ->
     assert (config.secondary_restoration, config.tvai_denoise, config.denoise_strength) == ("none", False, "none")
     standard = gui_session_config(replace(settings, restoration_model="basicvsrpp"))
     assert (standard.secondary_restoration, standard.tvai_denoise, standard.denoise_strength) == ("tvai", True, "high")
-    auto_split = gui_session_config(replace(settings, ltx_auto_split=True))
-    assert (auto_split.secondary_restoration, auto_split.tvai_denoise, auto_split.denoise_strength) == (
-        "tvai", True, "high"
+    routing = gui_session_config(replace(settings, ltx_auto_split=True))
+    assert (routing.secondary_restoration, routing.tvai_denoise, routing.denoise_strength) == ("none", False, "high")
+
+
+@pytest.mark.parametrize(("routing", "percent"), [(True, 10.0), (False, None)])
+def test_ltx_jobs_route_small_mosaics_only_when_turned_on(routing, percent) -> None:
+    settings = AppSettings(restoration_model="ltx", ltx_auto_split=True) if routing else AppSettings(restoration_model="ltx")
+
+    assert gui_session_config(settings).ltx_auto_split_percent == percent
+
+
+def test_video_session_config_without_a_restoration_model_drops_its_restoration_extras() -> None:
+    settings = replace(
+        AppSettings(), restoration_model="none", secondary_restoration="tvai", tvai_denoise=True, denoise_strength="high"
     )
+
+    config = gui_session_config(settings)
+
+    assert (config.restoration_model_name, config.restoration_model_path) == ("none", None)
+    assert (config.secondary_restoration, config.tvai_denoise, config.denoise_strength) == ("none", False, "none")
 
 
 def test_video_session_key_tracks_model_and_ltx_variant() -> None:
@@ -92,6 +114,7 @@ def test_video_session_key_tracks_model_and_ltx_variant() -> None:
 
     assert video_session_key(ltx) != video_session_key(AppSettings())
     assert video_session_key(replace(ltx, ltx_fast=True)) != video_session_key(ltx)
+    assert video_session_key(replace(ltx, ltx_previous_models=True)) != video_session_key(ltx)
     assert video_session_key(replace(ltx, ltx_seed=1, ltx_large_canvas=True)) == video_session_key(ltx)
 
 

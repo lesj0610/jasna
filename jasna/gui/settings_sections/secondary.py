@@ -213,16 +213,16 @@ class SecondarySection:
         self._widgets["rtx_scale"].configure(state="disabled" if self._ltx_only else state)
 
     def layout(self, level: str, *, standard: bool, ltx: bool) -> bool:
-        """The TVAI model and worker count are expert settings."""
+        """The TVAI model and worker count are expert settings; hidden without a restoration model."""
         layout_rows(self._tvai_rows, level, standard=standard, ltx=ltx)
-        return True
+        return standard or ltx
 
     def set_gpu_support(self, vendor: AcceleratorVendor) -> None:
         self._vendor = vendor
         self.set_enabled(self._enabled)
 
     def set_ltx_only(self, ltx_only: bool) -> None:
-        """LTX without auto split: only RTX Super Res, always 2x."""
+        """LTX: only RTX Super Res, always 2x."""
         self._ltx_only = ltx_only
         if ltx_only:
             self._ltx_only_note.pack(fill="x", after=self._engines_frame)

@@ -16,9 +16,18 @@ from jasna import license_status, os_utils, startup_timing, system_requirements,
 from jasna.accelerator import AcceleratorVendor
 from jasna.gui.branding import install_window_icon
 from jasna.gui import scaling, system_checks, system_stats
-from jasna.gui import activation_worker
+from jasna import nvidia_gpus, updater
+from jasna.gpu_choice import limit_cuda_to_chosen_gpu
+from jasna.gui import activation_worker, update_worker
+from jasna.gui.update_dialog import UpdateDialog
 from jasna.gui.theme import Colors, Sizing, apply_ui_fonts
-from jasna.gui.components import XianyuQrDialog, Toast, ShutdownCountdownDialog, CloseWhileProcessingDialog, OptionsDialog
+from jasna.gui.components import (
+    XianyuQrDialog,
+    Toast,
+    ShutdownCountdownDialog,
+    CloseWhileProcessingDialog,
+    OptionsDialog,
+)
 from jasna.gui.header_bar import HeaderBar
 from jasna.gui.queue_panel import QueuePanel
 from jasna.gui.settings_panel import SettingsPanel
@@ -28,9 +37,12 @@ from jasna.gui.gui_logging import install_gui_logging
 from jasna.gui.processor import Processor, ProgressUpdate
 from jasna.user_settings import read_settings
 from jasna.gui.queues import MainThreadCalls
-from jasna.gui import saved_queue, tray
-from jasna.gui.models import AppSettings, JobStatus, PresetManager
-from jasna.gui.start_flow import StartBlock, StartBlocked, read_ltx_license, start_blocker
+from jasna.gui import job_history, saved_queue, tray
+from jasna.gui.history_dialog import HistoryDialog
+from jasna.gui.gpu_support import GpuSupport, fit_to_gpu
+from jasna.gui.job_queue import queue_position
+from jasna.gui.models import AppSettings, JobItem, JobStatus, PresetManager, job_settings
+from jasna.gui.start_flow import StartBlock, StartBlocked, jobs_by_preset, read_ltx_license, start_blocker
 from jasna.gui.validation import any_job_uses_ltx, job_is_resumable
 from jasna.gui.locales import get_locale, t
 from jasna.media.media_files import IMAGE_EXTENSIONS, file_dialog_patterns
@@ -88,14 +100,18 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         
         self._logs_visible = False
         self._processor: Processor | None = None
-        self._job_start_times: dict[int, float] = {}
         self._processing_start_time: float = 0.0
+        self._last_job_ending: JobStatus | None = None
+        self._gpu_support: GpuSupport | None = None  # None until the CUDA warm-up reports the GPU
         self._preview_gpu_owners: set[object] = set()
         self._video_player_dialog = None
         self._segment_editor = None
         self._closing_after_player = False
         self._queue_restored = False
         self._preset_manager = PresetManager()
+        self._staged_update = None
+        self._run_settings: AppSettings | None = None
+        self._run_presets: dict[str, AppSettings] = {}  # read by the processor thread during a run
         self._tray = tray.TrayIcon(
             on_open=lambda: self._main_thread.post(self._show_from_tray),
             on_quit=lambda: self._main_thread.post(self._quit_from_tray),
@@ -105,9 +121,10 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._t_ui_built = startup_timing.elapsed_ms()
         self._setup_processor()
         self._system_stats_stop = threading.Event()
+        self._nvidia_gpus: tuple[nvidia_gpus.NvidiaGpu, ...] = ()
         self._system_stats_thread = system_stats.start_poller(
             self._system_stats_stop,
-            lambda stats: self._main_thread.post(lambda: self._control_bar.set_system_stats(stats)),
+            lambda stats: self._main_thread.post(lambda: self._show_system_stats(stats)),
         )
 
         self.protocol("WM_DELETE_WINDOW", self._on_close_requested)
@@ -120,6 +137,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.after_idle(self._warn_if_installed_on_hard_disk)
         self.after_idle(self._warn_if_older_version_files_left)
         self.after_idle(self._start_update_check)
+        self.after_idle(update_worker.start_clean_finished_updates)
         self.after_idle(license_status.start_pc_license_refresh)
 
         if self._preset_manager.get_system_check_passed_version() != __version__:
@@ -147,6 +165,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_options=self._show_options,
             on_open_player=self._open_video_player,
             on_system_check=lambda: self._show_system_check(quit_when_blocked=False),
+            on_update=self._show_update,
         )
         self._header_bar.pack(fill="x")
         self._build_footer()
@@ -188,6 +207,8 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._settings_panel = SettingsPanel(self._workspace, self._preset_manager, ltx_models=self._ltx_models)
         self._settings_panel.configure(cursor="arrow")
         self._settings_panel.set_on_interactive_image_restore(self._open_interactive_image_restore)
+        self._settings_panel.set_on_presets_changed(self._offer_presets)
+        self._offer_presets()
 
         self._workspace.add(
             self._queue_panel,
@@ -208,6 +229,8 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         self._queue_panel.set_on_output_changed(self._on_output_changed)
         self._queue_panel.set_on_play(self._open_video_player)
+        self._queue_panel.set_on_show_history(self._show_history)
+        self._queue_panel.set_preset_check(self._preset_usable_now)
         if self.TkdndVersion is not None:
             self._queue_panel.enable_file_drop()
         
@@ -294,7 +317,20 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
 
     def _set_gpu_support(self, vendor: AcceleratorVendor, blackwell: bool, frame_generation: bool) -> None:
+        self._gpu_support = GpuSupport(vendor, blackwell, frame_generation)
         self._settings_panel.set_gpu_support(vendor=vendor, blackwell=blackwell, frame_generation=frame_generation)
+
+    def _presets_for_this_gpu(self) -> dict[str, AppSettings]:
+        """Every preset as saved, with what this GPU cannot use set back like the settings panel does."""
+        factory, user = self._preset_manager.get_all_preset_names()
+        presets = {name: self._preset_manager.get_preset(name) for name in factory + user}
+        if self._gpu_support is None:
+            return presets
+        return {name: fit_to_gpu(preset, self._gpu_support) for name, preset in presets.items()}
+
+    def _show_system_stats(self, stats: system_stats.SystemStats) -> None:
+        self._nvidia_gpus = stats.nvidia_gpus
+        self._control_bar.set_system_stats(stats)
 
     def _stop_system_stats_poller(self):
         self._system_stats_stop.set()
@@ -311,25 +347,28 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
         self._request_quit()
 
-    def _request_quit(self):
+    def _request_quit(self) -> bool:
+        """False when Jasna stays open for now: a job runs and the user is asked first, or something was kept open."""
         if self._processor and self._processor.is_running():
             CloseWhileProcessingDialog(self, on_minimize=self.iconify, on_quit=self._on_close)
-            return
-        self._on_close()
+            return False
+        return self._on_close()
 
-    def _on_close(self):
+    def _on_close(self) -> bool:
+        """Close Jasna; False when it stays open for now (the user kept a download or the Segment Editor
+        open, or it closes once the video player has)."""
         if self._ltx_models.downloading or self._dlss5_runtime.downloading:
             from tkinter import messagebox
 
             title = t("dlss5_download_title") if self._dlss5_runtime.downloading else t("ltx_download_title")
             if not messagebox.askyesno(title, t("ltx_download_close_confirm")):
-                return
+                return False
         if self._video_player_dialog is not None:
             self._closing_after_player = True
             self._video_player_dialog.request_close()
-            return
+            return False
         if not self._close_segment_editor():
-            return
+            return False
         try:
             if self._processor:
                 self._processor.stop()
@@ -339,10 +378,16 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self._tray.hide()
             self._stop_system_stats_poller()
             self._main_thread.close()
+            if self._staged_update is not None:
+                try:
+                    updater.start_update_helper(self._staged_update, relaunch=True)
+                except OSError:
+                    logger.warning("Could not start the update to %s", self._staged_update, exc_info=True)
             self.destroy()
-        
+        return True
+
     def _show_options(self):
-        OptionsDialog(self, tray.tray_support(), self._on_update_check_changed)
+        OptionsDialog(self, tray.tray_support(), self._on_update_check_changed, self._nvidia_gpus)
 
     def _start_update_check(self):
         activation_worker.start_update_check(
@@ -353,6 +398,20 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if error is not None:
             logger.warning("Could not check for a new version: %s", error)
         self._header_bar.show_update(version if read_settings().get(update_check.ENABLED_SETTING, True) else None)
+
+    def _show_update(self, version: str):
+        UpdateDialog(
+            self,
+            version,
+            self._main_thread,
+            is_processing=lambda: self._processor is not None and self._processor.is_running(),
+            on_installed=self._close_for_update,
+        )
+
+    def _close_for_update(self, folder: Path) -> bool:
+        """Install the staged update when Jasna closes, and close it now; False when it stays open for now."""
+        self._staged_update = folder
+        return self._request_quit()
 
     def _on_update_check_changed(self, enabled: bool):
         if enabled:
@@ -412,8 +471,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self._log_panel.warning(t("wizard_warnings_only"))
             
     def _on_jobs_changed(self):
-        jobs = self._queue_panel.get_jobs()
-        self._control_bar.set_queue_total(len(jobs))
+        self._show_queue_position(self._queue_panel.get_jobs())
         self._update_start_button_state()
         self._save_queue()
 
@@ -422,9 +480,21 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._queue_restored = True
         self._queue_panel.add_jobs(saved_queue.load_queue())
 
+    def _offer_presets(self):
+        factory, user = self._preset_manager.get_all_preset_names()
+        self._queue_panel.set_preset_names(factory + user)
+
     def _save_queue(self):
         if self._queue_restored:
             saved_queue.save_queue(self._queue_panel.get_jobs())
+
+    def _show_history(self):
+        HistoryDialog(
+            self,
+            job_history.load_history(),
+            on_queue_again=lambda entry: bool(self._queue_panel.add_jobs([saved_queue.job_from_dict(entry.job)])),
+            on_clear=job_history.clear_history,
+        )
 
     def _on_output_changed(self, folder: str, pattern: str):
         self._preset_manager.set_last_output_folder(folder)
@@ -586,34 +656,34 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         output_folder = self._queue_panel.get_output_folder()
         output_pattern = self._queue_panel.get_output_pattern()
         settings = self._settings_panel.get_settings()
+        presets = self._presets_for_this_gpu()
+        runs = jobs_by_preset(settings, jobs, presets.get)
 
-        blocked = start_blocker(
-            settings,
-            jobs,
-            ltx_ready=self._settings_panel.ltx_unavailable_reason() is None,
-            ltx_runs_on_this_pc=self._settings_panel.ltx_runs_on_this_pc(),
-            ltx_downloadable=self._ltx_models.state.downloadable,
-            dlss5_installed=self._dlss5_runtime.installed,
-            ltx_license=lambda: read_ltx_license(self._ltx_models.directory, settings),
-        )
-        if blocked is not None:
-            self._resolve_start_block(blocked, settings)
-            return
+        for preset, run_settings, run_jobs in runs:
+            blocked = self._run_blocker(preset, run_settings, run_jobs)
+            if blocked is not None:
+                self._resolve_start_block(blocked, run_settings)
+                return
 
         try:
             from jasna.gui.engine_preflight import first_run_warning, run_engine_preflight
 
-            preflight = run_engine_preflight(settings)
-            if preflight.missing:
+            missing = list(dict.fromkeys(
+                requirement.key for _preset, run_settings, _jobs in runs
+                for requirement in run_engine_preflight(run_settings).missing
+            ))
+            if missing:
                 from tkinter import messagebox
 
-                msg = first_run_warning([requirement.key for requirement in preflight.missing])
+                msg = first_run_warning(missing)
                 messagebox.showinfo(t("engine_first_run_title"), msg)
                 self._log_panel.warning(msg)
         except Exception as e:
             self._log_panel.warning(f"Engine preflight warning failed: {e}")
 
-        trial = settings.ltx_trial and any_job_uses_ltx(jobs, settings)
+        trial = any(
+            run_settings.ltx_trial and any_job_uses_ltx(run_jobs, run_settings) for _preset, run_settings, run_jobs in runs
+        )
         if trial:
             Toast.show(self, t("toast_ltx_trial"), "warning", rely=0.9)
             self._log_panel.warning(t("toast_ltx_trial"))
@@ -622,7 +692,9 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self._queue_panel.reset_jobs_for_run()
         
         self._header_bar.set_status("PROCESSING", Colors.STATUS_PROCESSING)
-        self._control_bar.set_resumable(any(job_is_resumable(job, settings) for job in jobs))
+        self._control_bar.set_resumable(any(
+            job_is_resumable(job, run_settings) for _preset, run_settings, run_jobs in runs for job in run_jobs
+        ))
         self._control_bar.set_running(True)
         
         # Disable settings and output controls while running
@@ -636,15 +708,60 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._log_panel.info(f"Files queued: {len(jobs)}")
 
         self._processing_start_time = time.time()
-        self._job_start_times.clear()
+        self._last_job_ending = None
+        self._run_settings, self._run_presets = settings, presets
         self._processor.start(
             self._queue_panel.job_queue,
             settings,
             output_folder,
             output_pattern,
+            presets=presets,
         )
         self._update_video_player_button_state()
                 
+    def _run_blocker(self, preset: str | None, run_settings: AppSettings, run_jobs: list) -> StartBlocked | None:
+        """What stops ``run_jobs`` from running with ``preset`` (None: the settings panel's), see ``start_blocker``."""
+        blocked = start_blocker(
+            run_settings,
+            run_jobs,
+            ltx_ready=self._settings_panel.ltx_unavailable_reason_for(run_settings) is None,
+            ltx_runs_on_this_pc=self._settings_panel.ltx_runs_on_this_pc(),
+            ltx_downloadable=self._ltx_models.state.downloadable,
+            dlss5_installed=self._dlss5_runtime.installed,
+            ltx_license=lambda: read_ltx_license(self._ltx_models.directory, run_settings),
+        )
+        if blocked is not None and preset is not None and blocked.block is StartBlock.OFFER_LTX_TRIAL:
+            # The trial switch belongs to the settings panel; a saved preset cannot take the offer.
+            blocked = StartBlocked(StartBlock.INVALID, (t("error_preset_needs_ltx_license", preset=preset),))
+        return blocked
+
+    def _preset_usable_now(self, jobs: list, preset: str | None) -> bool:
+        """While the queue runs, waiting videos take ``preset`` only when it passes the Start checks; a refusal is
+        shown. A preset made after Start is frozen for the run here."""
+        if self._processor is None or not self._processor.is_running():
+            return True
+        if preset is not None and preset not in self._run_presets:
+            fitted = self._presets_for_this_gpu().get(preset)
+            if fitted is not None:
+                self._run_presets[preset] = fitted
+        preset, run_settings = job_settings(self._run_settings, preset, self._run_presets.get)
+        blocked = self._run_blocker(preset, run_settings, jobs)
+        if blocked is None:
+            return True
+        from tkinter import messagebox
+
+        match blocked.block:
+            case StartBlock.INVALID:
+                reasons = blocked.errors
+            case StartBlock.LTX_LOCKED:
+                reasons = (t("ltx_blocked_text"),)
+            case _:
+                reasons = (t("error_preset_needs_stop"),)
+        message = "\n".join(reasons)
+        self._log_panel.error(message)
+        messagebox.showerror(t("queue_preset"), message, parent=self)
+        return False
+
     def _resolve_start_block(self, blocked: StartBlocked, settings: AppSettings) -> None:
         from tkinter import messagebox
 
@@ -702,47 +819,38 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             messagebox.showerror(t("license_problem_title"), update.message, parent=self)
         jobs = self._queue_panel.get_jobs()
         job_id = update.job_id
-        
+        position = self._show_queue_position(jobs)  # the processor set the job's status before posting
+
         if update.status == JobStatus.PROCESSING:
             if update.resumable is not None:
                 self._control_bar.set_resumable(update.resumable)
-            self._job_start_times.setdefault(job_id, time.time())
-            # Resolve current queue position for control bar display
-            filename = ""
-            queue_current = 0
-            for i, j in enumerate(jobs):
-                if j.id == job_id:
-                    filename = j.filename
-                    queue_current = i + 1
-                    break
             self._control_bar.update_progress(
-                filename=filename,
+                filename=next((job.filename for job in jobs if job.id == job_id), ""),
                 percent=update.progress,
                 fps=update.fps,
                 eta_seconds=update.eta_seconds,
-                queue_current=queue_current,
-                queue_total=len(jobs),
                 stage=update.stage,
             )
-            self._tray.set_title(f"Jasna - {update.progress:.0f}% ({queue_current}/{len(jobs)})")
+            self._tray.set_title(f"Jasna - {update.progress:.0f}% ({position}/{len(jobs)})")
             self._queue_panel.set_running(True, processing_job_id=job_id)
-        if update.status == JobStatus.PENDING:
-            self._job_start_times.pop(job_id, None)
-        job_elapsed: float | None = None
-        if update.status == JobStatus.COMPLETED:
-            start = self._job_start_times.pop(job_id, None)
-            job_elapsed = time.time() - start if start is not None else 0.0
         self._queue_panel.update_job_status(
             job_id,
             update.status,
             update.progress / 100.0,
             update.fps,
             update.eta_seconds,
-            elapsed_seconds=job_elapsed,
             stage=update.stage,
         )
         if update.status is not JobStatus.PROCESSING:
+            self._last_job_ending = update.status
+            if update.status in (JobStatus.SKIPPED, JobStatus.ERROR):
+                self._control_bar.set_job_ended(t("job_skipped" if update.status is JobStatus.SKIPPED else "job_error"))
             self._save_queue()
+
+    def _show_queue_position(self, jobs: list[JobItem]) -> int:
+        position = queue_position(jobs)
+        self._control_bar.set_queue_position(position, len(jobs))
+        return position
             
     def _on_processor_log(self, level: str, message: str):
         self._main_thread.post(lambda: self._log_panel.add_log(level, message))
@@ -753,12 +861,15 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def _handle_complete(self, queue_finished: bool):
         self._header_bar.set_status("IDLE", Colors.STATUS_PENDING)
         self._tray.set_title("Jasna")
-        if queue_finished:
+        if not queue_finished:
+            self._control_bar.reset()
+        elif self._last_job_ending is JobStatus.COMPLETED:
             elapsed_seconds = time.time() - self._processing_start_time if self._processing_start_time else 0.0
             self._control_bar.set_completed(elapsed_seconds)
             self._log_panel.info("All jobs completed")
         else:
-            self._control_bar.reset()
+            self._control_bar.set_running(False)  # the bar keeps showing how the last job ended
+            self._log_panel.info("All jobs completed")
         self._update_start_button_state()
         self._enable_run_settings()
         self._queue_panel.set_running(False)
@@ -794,6 +905,7 @@ def run_gui():
     """Entry point to run the GUI application."""
     from jasna.bootstrap import configure_process
     configure_process()
+    unusable_gpu = limit_cuda_to_chosen_gpu()
 
     # Set up basic logging - will be connected to GUI after app creation
     logging.basicConfig(
@@ -822,6 +934,8 @@ def run_gui():
         return
     
     install_gui_logging(app._main_thread, app._log_panel)
+    if unusable_gpu is not None:
+        logger.warning("The graphics card picked in Options can't be used (%s); Jasna picks one itself", unusable_gpu)
 
     app.mainloop()
 
