@@ -9,7 +9,7 @@ description = "Jasna"
 requires-python = ">=3.12"
 dependencies = [
   # Exact pin: the release VALI wheel is built against the same pyav-ffmpeg libraries
-  # this wheel bundles, so bump both together.
+  # this wheel bundles (av 18.1.1 ships newer libavcodec / libavformat builds), so bump both together.
   "av==18.1.0",
   "numpy>=1.26",
   "psutil",
@@ -17,20 +17,23 @@ dependencies = [
   "huggingface-hub",
   "safetensors>=0.6",
   "requests",
-  "mmengine==0.10.7",
-  "opencv-python<5",
+  "mmengine",
+  "opencv-python",
   "Pillow",
   "tqdm",
-  "customtkinter==6.0.0",
+  "customtkinter",
   "tkinterdnd2",
   "pystray; sys_platform == 'win32'",
   "jeepney; sys_platform == 'linux'",
-  "python-vlc==3.0.21203",
+  "python-vlc",
   # Older versions cannot reconstruct YOLO checkpoints under the release's weights-only policy.
   "ultralytics>=8.4.96,<8.5",
   # Not imported directly; ultralytics needs it to export YOLO models for TensorRT.
   "onnx",
   "cryptography>=42",
+  # LTX kernels: INT8 attention and the ConvRot int8 / int4 linears. Prebuilt abi3 wheels for Linux and Windows; the same
+  # wheels carry the HIP backends. Unpinned on purpose: always the latest release.
+  "comfy-kitchen",
 ]
 
 [project.scripts]
@@ -38,16 +41,16 @@ jasna = "jasna.main:main"
 
 [project.optional-dependencies]
 nvidia = [
-  "torch==2.12.1+cu130",
-  "torchvision==0.27.1+cu130",
-  "tensorrt==10.16.1.11",
-  "torch-tensorrt==2.12.0",
-  "nvidia-vfx==0.2.0.0",
-  # LTX self-attention kernel (INT8, prebuilt abi3 wheels for Linux and Windows).
-  "comfy-kitchen==0.2.38",
+  # Unpinned: install with --extra-index-url https://download.pytorch.org/whl/cu132 for the CUDA build of torch.
+  # torch-tensorrt carries the torch / tensorrt pairing itself, so the resolver picks a matching set.
+  "torch",
+  "torchvision",
+  "tensorrt",
+  "torch-tensorrt",
+  "nvidia-vfx",
   "scipy",
-  # torch.compile and the LTX Triton kernels; Linux torch wheels bring triton 3.7.1 themselves.
-  "triton-windows==3.7.1.post27; sys_platform == 'win32'",
+  # torch.compile and the LTX Triton kernels; Linux torch wheels bring triton themselves.
+  "triton-windows; sys_platform == 'win32'",
   # The VALI decode backend needs the corruption-tolerant fork (codeberg.org/Kruk2/vali,
   # DecodeSingleSurfaceAsyncDetailed); with the stock PyPI wheel the reader
   # falls back to PyAV at open time. Release builds use the fork wheel.
@@ -65,8 +68,6 @@ amd = [
   # Windows ROCm torch wheel intentionally has no distributed_c10d extension.
   "transformers==5.1.0",
   "numpy==1.26.4",
-  # LTX kernels: the same wheels carry prebuilt HIP backends (Linux and Windows).
-  "comfy-kitchen==0.2.38",
 ]
 dev = [
   "nuitka>=2.4",

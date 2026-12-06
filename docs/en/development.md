@@ -45,7 +45,7 @@ standalone Python with a `no-xft` Tk renders every GUI font as bitmap `fixed`.
 ```bash
 uv venv --python /usr/bin/python3.13 --no-managed-python --no-python-downloads .venv
 source .venv/bin/activate
-uv pip install -e ".[nvidia,dev]" --extra-index-url https://download.pytorch.org/whl/cu130
+uv pip install -U -e ".[nvidia,dev]" --extra-index-url https://download.pytorch.org/whl/cu132
 ```
 
 Ubuntu 22.04 has no Python 3.13 package; build one against `tk-dev` and
@@ -163,16 +163,14 @@ uv python install 3.13
 uv venv --python 3.13 .venv
 .venv\Scripts\activate
 uv pip install torch==2.14.0+cu134 torchvision==0.29.0+cu134 --extra-index-url https://pypi.nvidia.com/nvtorch_oot
-"opencv-python==5.1.0.95" | Out-File -Encoding ascii override.txt
-uv pip install -e . --extra-index-url https://pypi.nvidia.com/nvtorch_oot --override override.txt
+uv pip install -e . --extra-index-url https://pypi.nvidia.com/nvtorch_oot
 uv pip install triton-windows==3.8.0.post29
 ```
 
 Do not use `.[nvidia]` here: `tensorrt`, `torch-tensorrt` and `python_vali`
 have no `win_arm64` wheels at all, and `torch` for `win_arm64` comes from
-NVIDIA's index above. The override covers two pins: `opencv-python<5` (first
-`win_arm64` wheel is 5.1.0.95) and `triton-windows==3.7.1.post27`
-(`win_amd64` only; 3.8.0.post29 has `win_arm64`). Check:
+NVIDIA's index above. `triton-windows` is installed on its own because
+3.8.0.post29 is the release with a `win_arm64` wheel. Check:
 
 ```powershell
 python -c "import torch; print(torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))"
@@ -185,9 +183,9 @@ On GB10 this prints
 | --- | --- | --- |
 | PyTorch CUDA | works | native `win_arm64` wheels from [NVIDIA's index](https://pypi.nvidia.com/nvtorch_oot/), `sm_121` |
 | Restoration inference (torch path, e.g. BasicVSR++ checkpoints) | works | model forward passes verified on GB10 hardware |
-| Mosaic detection (RF-DETR / YOLO) | does not work yet | the NVIDIA path builds TensorRT engines; `tensorrt==10.16.1.11` has no `win_arm64` wheel, and engine builds with the 11.x ARM64 wheels fail |
+| Mosaic detection (RF-DETR / YOLO) | does not work yet | the NVIDIA path builds TensorRT engines; `tensorrt` has no `win_arm64` wheel, and engine builds with the 11.x ARM64 wheels fail |
 | Output encoding | does not work yet | PyAV `win_arm64` wheels ship without NVENC (`hevc_nvenc` missing in `av==18.1.0`) and there is no CPU encoder fallback |
-| LTX | not verified | `comfy-kitchen==0.2.38` does ship a `win_arm64` wheel; the Triton kernels have not been exercised on `sm_121` |
+| LTX | not verified | `comfy-kitchen` ships a `win_arm64` wheel; the Triton kernels have not been exercised on `sm_121` |
 
 The detection and encoder gaps are being worked on as separate small PRs,
 tracked in [#641](https://github.com/Kruk2/jasna/issues/641).
